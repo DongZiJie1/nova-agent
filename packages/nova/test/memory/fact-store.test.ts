@@ -289,14 +289,19 @@ describe("FactStore lifecycle", () => {
 		expect(store.archive(fact.id, "manual")).toBe(false);
 	});
 
-	it("counts retrievals and records the last retrieval time in one write", () => {
+	it("credits helpful recalls once per turn across writes and reloads", () => {
 		const agentDir = createAgentDir();
 		const store = createStore(agentDir);
 		const first = createdFact(store.add(makeDraft("项目使用 pnpm 管理依赖")));
 		const second = createdFact(store.add(makeDraft("周末喜欢徒步旅行")));
 
-		store.recordRetrieval([first.id, second.id]);
-		store.recordRetrieval([first.id, first.id]);
+		store.recordHelpfulRecalls(
+			new Map([
+				[first.id, new Set(["session:1"])],
+				[second.id, new Set(["session:1"])],
+			]),
+		);
+		createStore(agentDir).recordHelpfulRecalls(new Map([[first.id, new Set(["session:1", "session:2"])]]));
 
 		const reloaded = createStore(agentDir).list();
 		const firstAfter = reloaded.find((fact) => fact.id === first.id);
@@ -396,7 +401,7 @@ describe("FactStore update", () => {
 			store.add(makeDraft("项目使用 pnpm 管理依赖", { kind: "decision", importance: 2, topics: ["tooling"] })),
 		);
 		store.setPinned(before.id, true);
-		store.recordRetrieval([before.id]);
+		store.recordHelpfulRecalls(new Map([[before.id, new Set(["session:1"])]]));
 		await delay(5);
 
 		const result = store.update(before.id, { text: "  项目统一使用   pnpm 管理依赖  " });

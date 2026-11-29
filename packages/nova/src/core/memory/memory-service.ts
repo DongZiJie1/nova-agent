@@ -3,8 +3,7 @@
  *
  * 注入走 `after_user_message`：每累积 `facts.retrievalInterval` 条用户消息检索一次事实，
  * 把这期间的用户消息合并成查询，结果作为带标签的 custom 消息插在当前用户消息之后。
- * 默认 `retrievalInterval: 1`，即每条用户消息都检索一次；已经注入过的事实 id 会从候选里剔除，
- * 并写进检索上下文，避免同一个会话里反复注入同样的记忆。
+ * 默认 `retrievalInterval: 1`，即每条用户消息都检索一次；仍在当前上下文中的事实从候选剔除。
  *
  * 执行器 `runExtraction` 把"当前分支上待处理的消息 → 模型 → 事实"封装成一次可独立调用的操作；
  * `MemoryService` 只负责把它挂到生命周期钩子上，钩子一律只入队并立即返回（`session_end` 例外），
@@ -36,12 +35,14 @@ import type { FactStore } from "./fact-store.ts";
 import { truncateFactText } from "./fact-text.ts";
 import { appendExtractionMarker, readExtractionMarker, selectPendingEntries } from "./memory-marker.ts";
 import { reviewFacts } from "./memory-review.ts";
-import { selectFactsForQuery } from "./memory-selection.ts";
+import { currentMemoryContext, selectFactsForQuery } from "./memory-selection.ts";
 import type { ResolvedMemorySettings } from "./memory-settings.ts";
+import { assessHelpfulRecalls, initializeRecallAssessment, MEMORY_RETRIEVAL_CUSTOM_TYPE } from "./recall-assessment.ts";
 import { SuggestionStore } from "./suggestion-store.ts";
 
 /** 注入消息的 custom type；不会被当成普通用户消息显示。 */
-export const MEMORY_RETRIEVAL_CUSTOM_TYPE = "nova.memory_retrieval";
+export { MEMORY_RETRIEVAL_CUSTOM_TYPE } from "./recall-assessment.ts";
+
 /** 交给模型的最近事实条数上限。 */
 const RECENT_FACT_LIMIT = 20;
 /** 只入队的钩子处理器给生命周期框架的超时预算。 */
@@ -68,6 +69,7 @@ function combineRetrievalQueries(queries: string[]): string {
 
 export interface RunExtractionOptions {
 	manager: SessionManager;
+	branch?: SessionEntry[];
 	settings: ResolvedMemorySettings;
 	store: FactStore;
 	complete: ExtractionCompletion;
@@ -162,9 +164,18 @@ function isCreatedToday(fact: Fact, now: Date): boolean {
  * 让这段消息留到下一次触发再试。
  */
 export async function runExtraction(options: RunExtractionOptions): Promise<RunExtractionResult> {
-	const branch = options.manager.getBranch();
+	const branch = options.branch ?? options.manager.getBranch();
 	const agentExperience = branch.some((entry) => entry.type === "custom" && entry.customType === "persistent_agent");
-	const markerState = readExtractionMarker({ getEntries: () => branch });
+	const currentBranch = options.branch ? options.manager.getBranch() : branch;
+	const markerState = readExtractionMarker({ getEntries: () => currentBranch });
+	const through = markerState.marker?.throughEntryId;
+	if (
+		options.branch &&
+		through &&
+		!branch.some((entry) => entry.id === through) &&
+		currentBranch.some((entry) => entry.id === through)
+	)
+		return emptyResult();
 	const pending = selectPendingEntries(branch, markerState);
 	if (pending.length === 0) return emptyResult();
 
@@ -209,12 +220,18 @@ export async function runExtraction(options: RunExtractionOptions): Promise<RunE
 			projectKey: project.key,
 			sections: new UserMemoryStore(agentDirForStore(options.store)).list(),
 			recentFacts: recentFactsForPrompt(options.store),
+			explicitSessionFacts: options.store
+				.active()
+				.filter((fact) => fact.source.sessionId === source.sessionId && fact.source.model === "explicit"),
 		},
 		settings: options.settings,
 		complete: options.complete,
 		prefix: options.prefix,
 		signal: options.signal,
 	});
+
+	if (options.signal?.aborted || !options.manager.getBranch().some((entry) => entry.id === throughEntryId))
+		return emptyResult();
 
 	// 作用域校验：不属于当前项目的事实先降级为 transferable，再补来源项目并落库。
 	const scoped = validateProjectScope(extracted, computeProjectKey(options.cwd)).map((fact) =>
@@ -272,6 +289,7 @@ export interface MemoryServiceOptions {
 	settings: ResolvedMemorySettings;
 	store: FactStore;
 	complete: ExtractionCompletion;
+	completeSelection?: ExtractionCompletion;
 	getExtractionPrefix?: () => ExtractionPrefix | undefined;
 	hooks?: LifecycleHooks;
 }
@@ -298,6 +316,7 @@ export class MemoryService {
 	private disposed = false;
 	private turns = 0;
 	private queued = false;
+	private idleBranch: SessionEntry[] | undefined;
 	private drainPromise: Promise<void> | undefined;
 	private controller: AbortController | undefined;
 	private idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -306,22 +325,26 @@ export class MemoryService {
 	private turnsSinceRetrieval = 0;
 	/** 这几轮里还没参与检索的用户消息，下一次检索时合并成查询。 */
 	private pendingQueries: string[] = [];
-	/** 本会话已注入过的事实 id：从候选里剔除，同时写进检索上下文避免重复。 */
-	private readonly retrievedIds = new Set<string>();
 
 	constructor(options: MemoryServiceOptions) {
 		this.options = options;
 	}
 
 	/**
-	 * 注册 `after_user_message` 注入钩子；抽取开启时再注册 4 个抽取钩子。
-	 * 幂等，且记忆或事实关闭时不注册。关闭抽取仍保留注入，这是文档推荐过的组合。
+	 * 注册召回、空闲评估与抽取钩子。关闭抽取后仍可召回和评估。
 	 */
 	start(): void {
 		if (this.ready) return;
 		this.ready = true;
 		const settings = this.options.settings;
 		if (!settings.enabled || !settings.facts.enabled) return;
+		if (settings.extraction.idleMinutes > 0) {
+			try {
+				initializeRecallAssessment(this.options.session.sessionManager);
+			} catch (error) {
+				console.error("[memory:recall-assessment]", error);
+			}
+		}
 		const hooks = this.options.hooks ?? lifecycleHooks;
 		this.unsubscribers.push(
 			hooks.register("after_user_message", {
@@ -329,18 +352,33 @@ export class MemoryService {
 				timeoutMs: settings.facts.selectionTimeoutMs + SELECTION_TIMEOUT_MARGIN_MS,
 				handler: (context) => this.onAfterUserMessage(context),
 			}),
-		);
-		if (!settings.extraction.enabled) return;
-		this.unsubscribers.push(
-			hooks.register("turn_end", {
+			hooks.register("user_input", {
 				name: HOOK_NAME,
 				timeoutMs: HOOK_TIMEOUT_MS,
-				handler: (context) => this.onTurnEnd(context),
+				handler: (context) => {
+					if (this.isCurrentSession(context)) this.clearIdleTimer();
+				},
 			}),
 			hooks.register("agent_idle", {
 				name: HOOK_NAME,
 				timeoutMs: HOOK_TIMEOUT_MS,
 				handler: (context) => this.onAgentIdle(context),
+			}),
+			hooks.register("session_idle_timeout", {
+				name: HOOK_NAME,
+				timeoutMs: HOOK_TIMEOUT_MS,
+				handler: (context) => {
+					if (!this.isCurrentSession(context)) return;
+					this.idleBranch = context.session.sessionManager.getBranch();
+					this.enqueue("idle");
+				},
+			}),
+		);
+		this.unsubscribers.push(
+			hooks.register("turn_end", {
+				name: HOOK_NAME,
+				timeoutMs: HOOK_TIMEOUT_MS,
+				handler: (context) => this.onTurnEnd(context),
 			}),
 			hooks.register("before_compaction", {
 				name: HOOK_NAME,
@@ -377,6 +415,7 @@ export class MemoryService {
 	/** 取消进行中的抽取、等待队列清空并退订所有钩子。 */
 	async dispose(): Promise<void> {
 		this.queued = false;
+		this.idleBranch = undefined;
 		this.clearIdleTimer();
 		if (!this.disposed) {
 			this.disposed = true;
@@ -393,15 +432,15 @@ export class MemoryService {
 
 	/**
 	 * 每 `retrievalInterval` 条用户消息检索一次：把这几轮的用户消息合并成查询，
-	 * 选中的事实作为 custom 消息返回给 prompt。已注入过的 id 从候选剔除并写进检索上下文。
+	 * 选中的事实作为 custom 消息返回给 prompt。当前上下文中的事实从候选剔除。
 	 * 空消息、未到间隔、空结果、别的会话都返回 undefined，调用方据此什么都不插。
-	 * 选择模型失败时 `selectFactsForQuery` 自己回退打分，所以回退结果照常注入。
 	 * 计数在调用模型前清零：模型失败或超时不该让这几轮重复计入下一次。
 	 */
 	private async onAfterUserMessage(context: LifecycleContext): Promise<LifecycleHookResult | undefined> {
 		if (!this.isCurrentSession(context)) return undefined;
 		const prompt = context.promptText?.trim();
 		if (!prompt) return undefined;
+		this.clearIdleTimer();
 
 		this.pendingQueries.push(prompt);
 		this.turnsSinceRetrieval += 1;
@@ -411,25 +450,16 @@ export class MemoryService {
 		this.turnsSinceRetrieval = 0;
 		this.pendingQueries = [];
 
-		const result = await selectFactsForQuery({
+		const facts = await selectFactsForQuery({
 			store: this.options.store,
 			query,
 			cwd: this.options.cwd,
 			settings: this.options.settings,
-			complete: this.options.complete,
-			excludeIds: this.retrievedIds,
+			complete: this.options.completeSelection ?? this.options.complete,
+			context: currentMemoryContext(context.session.sessionManager),
 			signal: context.signal,
 		});
-		if (result.facts.length === 0) return undefined;
-		for (const fact of result.facts) this.retrievedIds.add(fact.id);
-		// 注入也是曝光：与显式检索共用同一套使用计数，注入过的事实才不会按
-		// 创建时间衰减沉底。写盘失败只记日志，不能把注入本身变成错误。
-		try {
-			this.options.store.recordUsage(result.facts.map((fact) => fact.id));
-		} catch (error) {
-			this.logInjectionError(error);
-		}
-
+		if (facts.length === 0) return undefined;
 		return {
 			messages: [
 				{
@@ -437,7 +467,7 @@ export class MemoryService {
 					content: [
 						{
 							type: "text",
-							text: renderRetrievalBlock(result.facts, this.options.settings.facts.maxTextChars),
+							text: renderRetrievalBlock(facts, this.options.settings.facts.maxTextChars),
 						},
 					],
 					display: true,
@@ -452,7 +482,11 @@ export class MemoryService {
 			// 新的一轮说明用户还在活动，取消等待中的空闲巩固。
 			this.clearIdleTimer();
 			this.turns += 1;
-			if (this.turns % this.options.settings.extraction.checkpointTurns === 0) this.enqueue("idle");
+			if (
+				this.options.settings.extraction.enabled &&
+				this.turns % this.options.settings.extraction.checkpointTurns === 0
+			)
+				this.enqueue("idle");
 		} catch (error) {
 			this.logExtractionError(error);
 		}
@@ -468,7 +502,7 @@ export class MemoryService {
 			this.clearIdleTimer();
 			const timer = setTimeout(() => {
 				this.idleTimer = undefined;
-				this.enqueue("idle");
+				void (this.options.hooks ?? lifecycleHooks).emit("session_idle_timeout", context.session);
 			}, minutes * 60_000);
 			timer.unref?.();
 			this.idleTimer = timer;
@@ -480,7 +514,7 @@ export class MemoryService {
 	private onBeforeCompaction(context: LifecycleContext): void {
 		try {
 			if (!this.isCurrentSession(context)) return;
-			this.enqueue("compaction");
+			if (this.options.settings.extraction.enabled) this.enqueue("compaction");
 		} catch (error) {
 			this.logExtractionError(error);
 		}
@@ -509,10 +543,28 @@ export class MemoryService {
 	private async drain(): Promise<void> {
 		while (this.queued && !this.disposed) {
 			this.queued = false;
+			const idleBranch = this.idleBranch;
+			this.idleBranch = undefined;
 			const controller = new AbortController();
 			this.controller = controller;
 			try {
+				if (idleBranch) {
+					try {
+						await assessHelpfulRecalls({
+							manager: this.options.session.sessionManager,
+							branch: idleBranch,
+							store: this.options.store,
+							complete: this.options.complete,
+							maxInputChars: this.options.settings.extraction.maxInputChars,
+							signal: controller.signal,
+						});
+					} catch (error) {
+						if (!controller.signal.aborted) console.error("[memory:recall-assessment]", error);
+					}
+				}
+				if (!this.options.settings.extraction.enabled || controller.signal.aborted) continue;
 				const extraction = await runExtraction({
+					branch: idleBranch,
 					manager: this.options.session.sessionManager,
 					settings: this.options.settings,
 					store: this.options.store,
@@ -572,9 +624,5 @@ export class MemoryService {
 
 	private logExtractionError(error: unknown): void {
 		console.error("[memory:extract]", error);
-	}
-
-	private logInjectionError(error: unknown): void {
-		console.error("[memory:inject]", error);
 	}
 }

@@ -297,8 +297,7 @@ describe("reviewFacts candidate selection", () => {
 		const used = addFact(ws, "Team prefers tabs for indentation", { importance: 3 });
 		const unused = addFact(ws, "Release notes must list breaking changes", { importance: 3 });
 		// recordUsage 每次只把同一 id 记一次，命中门槛需要两次调用。
-		ws.store.recordUsage([used.id]);
-		ws.store.recordUsage([used.id]);
+		ws.store.recordHelpfulRecalls(new Map([[used.id, new Set(["session:1", "session:2"])]]));
 		const settings: MemorySettings = { facts: { promotion: { minHits: 2 } } };
 		const recorder = completionReturning(suggestionReply([]));
 

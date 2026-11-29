@@ -412,29 +412,27 @@ export class FactStore {
 		});
 	}
 
-	/**
-	 * 记一次使用：显式检索与 prompt 注入共用同一套计数，注入过的事实同样
-	 * 刷新 `lastRetrievedAt`，避免只被自动注入的事实按创建时间衰减沉底。
-	 */
-	recordUsage(ids: string[]): void {
-		const wanted = new Set(ids);
-		if (wanted.size === 0) return;
+	/** Atomically credit useful recalls so replay after a marker write failure is safe. */
+	recordHelpfulRecalls(recalls: ReadonlyMap<string, ReadonlySet<string>>): void {
+		if (recalls.size === 0) return;
 		this.withLockedState((state) => {
-			const now = new Date().toISOString();
 			let changed = false;
+			const now = new Date().toISOString();
 			for (const fact of state.facts) {
-				if (!wanted.has(fact.id)) continue;
-				fact.retrievalCount += 1;
-				fact.lastRetrievedAt = now;
-				changed = true;
+				const turns = recalls.get(fact.id);
+				if (!turns) continue;
+				const credited = new Set(fact.creditedRecallTurns);
+				for (const turn of turns) {
+					if (credited.has(turn)) continue;
+					credited.add(turn);
+					fact.retrievalCount += 1;
+					fact.lastRetrievedAt = now;
+					changed = true;
+				}
+				fact.creditedRecallTurns = [...credited];
 			}
 			return { changed, result: undefined };
 		});
-	}
-
-	/** 显式检索的旧入口，语义等同于 `recordUsage`。 */
-	recordRetrieval(ids: string[]): void {
-		this.recordUsage(ids);
 	}
 
 	prune(options: PruneOptions = {}): { archived: number } {

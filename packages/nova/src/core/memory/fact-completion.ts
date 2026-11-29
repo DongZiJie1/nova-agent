@@ -10,6 +10,7 @@ import type { StreamFn } from "@dongzijie1/pi-agent-core";
 import { contentText, uuidv7 } from "@dongzijie1/pi-ai";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@dongzijie1/pi-ai/compat";
 import { completeSimple } from "@dongzijie1/pi-ai/compat";
+import type { ModelRegistry } from "../model-registry.ts";
 import type { ExtractionCompletion } from "./fact-extraction.ts";
 
 export interface CompletionAuth {
@@ -130,4 +131,20 @@ export function createExtractionCompletion(options: CreateExtractionCompletionOp
 			external?.removeEventListener("abort", onAbort);
 		}
 	};
+}
+
+export function createMemorySearchCompletion(
+	model: Model<Api>,
+	registry: ModelRegistry,
+	timeoutMs: number,
+): ExtractionCompletion {
+	return createExtractionCompletion({
+		model,
+		timeoutMs,
+		resolveAuth: async () => {
+			const auth = await registry.getApiKeyAndHeaders(model);
+			if (!auth.ok) throw new Error(auth.error);
+			return { apiKey: auth.apiKey, headers: auth.headers, env: auth.env };
+		},
+	});
 }

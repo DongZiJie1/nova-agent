@@ -1,7 +1,7 @@
 /**
  * `nova memory` 命令行：查看、检索、置顶、归档事实，以及会话抽取状态。
  *
- * 只做本地读写，不调用模型（补抽仍走正常会话或启动补偿）。
+ * 搜索调用模型，其余命令只做本地读写。
  * 约定：第一个参数不是 `memory` 时返回 false，交回 main 继续解析；
  * 任何错误只打印并返回 true，绝不向调用方抛。
  */
@@ -10,18 +10,24 @@ import { type Dirent, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
 import { APP_NAME, getAgentDir } from "./config.ts";
-import { FactIndex } from "./core/memory/fact-index.ts";
+import { createMemorySearchCompletion } from "./core/memory/fact-completion.ts";
+import type { ExtractionCompletion } from "./core/memory/fact-extraction.ts";
 import {
+	computeProjectKey,
 	type Fact,
 	type FactApplicability,
 	type FactKind,
 	isFactApplicability,
 	isFactKind,
 } from "./core/memory/fact-schema.ts";
+import { isFactEligible } from "./core/memory/fact-scoring.ts";
 import { FactStore, type FactUpdatePatch } from "./core/memory/fact-store.ts";
 import { readExtractionMarker, selectPendingEntries } from "./core/memory/memory-marker.ts";
 import { resolveSuggestion } from "./core/memory/memory-review.ts";
+import { selectMemoryCandidates } from "./core/memory/memory-selection.ts";
 import { type MemorySuggestion, SuggestionStore } from "./core/memory/suggestion-store.ts";
+import { ModelRegistry } from "./core/model-registry.ts";
+import { ModelRuntime } from "./core/model-runtime.ts";
 import { getDefaultSessionDir, loadEntriesFromFile, type SessionEntry } from "./core/session-manager.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 
@@ -34,12 +40,14 @@ export interface MemoryCommandRuntimeOptions {
 	agentDir?: string;
 	cwd?: string;
 	output?: (line: string) => void;
+	completeMemorySearch?: ExtractionCompletion;
 }
 
 interface MemoryCommandContext {
 	cwd: string;
 	agentDir: string;
 	write: (line: string) => void;
+	completeMemorySearch?: ExtractionCompletion;
 }
 
 interface ParsedMemoryArgs {
@@ -96,9 +104,10 @@ export async function handleMemoryCommand(args: string[], options: MemoryCommand
 		cwd: options.cwd ?? process.cwd(),
 		agentDir: options.agentDir ?? getAgentDir(),
 		write,
+		completeMemorySearch: options.completeMemorySearch,
 	};
 	try {
-		runMemorySubcommand(subcommand, parsed, context);
+		await runMemorySubcommand(subcommand, parsed, context);
 	} catch (error: unknown) {
 		// 事实库损坏或版本不兼容时只报错，不把异常抛回 main。
 		write(`Error: ${describeError(error)}`);
@@ -258,13 +267,17 @@ function editOnlyOption(parsed: ParsedMemoryArgs): string | undefined {
 	return undefined;
 }
 
-function runMemorySubcommand(subcommand: string, parsed: ParsedMemoryArgs, context: MemoryCommandContext): void {
+async function runMemorySubcommand(
+	subcommand: string,
+	parsed: ParsedMemoryArgs,
+	context: MemoryCommandContext,
+): Promise<void> {
 	switch (subcommand) {
 		case "list":
 			runList(parsed, context);
 			return;
 		case "search":
-			runSearch(parsed, context);
+			await runSearch(parsed, context);
 			return;
 		case "stat":
 			runStat(parsed, context);
@@ -345,7 +358,7 @@ function runList(parsed: ParsedMemoryArgs, context: MemoryCommandContext): void 
 	for (const line of lines.slice(1)) context.write(line);
 }
 
-function runSearch(parsed: ParsedMemoryArgs, context: MemoryCommandContext): void {
+async function runSearch(parsed: ParsedMemoryArgs, context: MemoryCommandContext): Promise<void> {
 	const query = parsed.positionals[0];
 	if (query === undefined) {
 		context.write('Error: Missing search query for "search".');
@@ -359,7 +372,34 @@ function runSearch(parsed: ParsedMemoryArgs, context: MemoryCommandContext): voi
 	}
 
 	const store = new FactStore(context.agentDir);
-	const hits = new FactIndex(store.list()).search(query, { limit: parsed.limit, includeArchived: false });
+	const settings = SettingsManager.create(context.cwd, context.agentDir);
+	const { facts } = settings.getMemorySettings();
+	const eligibility = { ...facts, projectKey: computeProjectKey(context.cwd) };
+	const candidates = store.active().filter((fact) => isFactEligible(fact, eligibility));
+	let complete = context.completeMemorySearch;
+	if (!complete && candidates.length > 0 && query.trim()) {
+		const runtime = await ModelRuntime.create({
+			authPath: join(context.agentDir, "auth.json"),
+			modelsPath: join(context.agentDir, "models.json"),
+		});
+		const provider = settings.getDefaultProvider();
+		const modelId = settings.getDefaultModel();
+		const model =
+			(provider && modelId ? runtime.getModel(provider, modelId) : undefined) ?? runtime.getAvailableSnapshot()[0];
+		if (!model) throw new Error("Memory search requires an available model.");
+		complete = createMemorySearchCompletion(model, new ModelRegistry(runtime), facts.selectionTimeoutMs);
+	}
+	const selected =
+		complete && query.trim()
+			? await selectMemoryCandidates({
+					query,
+					candidates,
+					complete,
+					limit: Math.min(20, parsed.limit ?? 8),
+					timeoutMs: facts.selectionTimeoutMs,
+				})
+			: [];
+	const hits = selected.map((fact, index) => ({ fact, score: 1 / (index + 1) }));
 
 	if (parsed.json) {
 		context.write(

@@ -370,7 +370,7 @@ describe("extractFacts", () => {
 		expect(diagnostics.some((message) => message.includes("greeting"))).toBe(true);
 	});
 
-	it("filters short, sensitive and low-importance facts", async () => {
+	it("filters short and sensitive facts while retaining low-importance facts", async () => {
 		const { complete } = makeComplete(
 			factJson([
 				extractedFact("用 pnpm"),
@@ -385,7 +385,7 @@ describe("extractFacts", () => {
 			settings: makeSettings({ minImportance: 2 }),
 			complete,
 		});
-		expect(facts).toHaveLength(1);
+		expect(facts).toHaveLength(2);
 		expect(facts[0]?.text).toBe("项目统一使用 pnpm 管理依赖");
 	});
 

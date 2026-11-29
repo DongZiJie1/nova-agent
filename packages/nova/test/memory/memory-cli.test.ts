@@ -7,6 +7,7 @@ import { type AddFactResult, type FactDraft, FactStore } from "../../src/core/me
 import { appendExtractionMarker } from "../../src/core/memory/memory-marker.ts";
 import { getDefaultSessionDir, SessionManager } from "../../src/core/session-manager.ts";
 import { handleMemoryCommand } from "../../src/memory-cli.ts";
+import { selectMatchingTestMemories } from "./memory-test-selection.ts";
 
 const TABS_TEXT = "Team prefers tabs for TypeScript source files";
 const RELEASE_TEXT = "Release cadence ships every two weeks on Thursday";
@@ -98,6 +99,7 @@ async function runMemory(ws: Workspace, args: string[]): Promise<CliResult> {
 		agentDir: ws.agentDir,
 		cwd: ws.cwd,
 		output: (line) => lines.push(line),
+		completeMemorySearch: async ({ userPrompt }) => selectMatchingTestMemories(userPrompt),
 	});
 	return { handled, lines, text: lines.join("\n") };
 }
@@ -366,7 +368,12 @@ describe("stat", () => {
 		const ws = workspace();
 		const seed = seedFacts(ws);
 		ws.store.archive(seed.push.id, "manual");
-		ws.store.recordRetrieval([seed.tabs.id, seed.release.id]);
+		ws.store.recordHelpfulRecalls(
+			new Map([
+				[seed.tabs.id, new Set(["session:1"])],
+				[seed.release.id, new Set(["session:1"])],
+			]),
+		);
 
 		const payload = jsonPayload(await runMemory(ws, ["stat", "--json"]));
 

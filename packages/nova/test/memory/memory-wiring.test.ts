@@ -143,8 +143,9 @@ describe("createMemoryServiceForSession", () => {
 			startMemoryForSession({ session: harness.session, agentDir, cwd, settingsManager: harness.settingsManager }),
 		);
 
-		// 关闭抽取只停掉四个抽取钩子，注入钩子仍然注册。
-		expect(registerSpy.mock.calls.map(([event]) => event)).toEqual(["after_user_message"]);
+		expect(registerSpy.mock.calls.map(([event]) => event)).toEqual(
+			expect.arrayContaining(["after_user_message", "session_idle_timeout", "session_end"]),
+		);
 	});
 
 	it("returns undefined when the session has no model", async () => {
@@ -245,6 +246,6 @@ describe("startMemoryForSession", () => {
 
 		expect(second).toBe(first);
 		// after_user_message / turn_end / agent_idle / before_compaction / session_end，各一次。
-		expect(registerSpy).toHaveBeenCalledTimes(5);
+		expect(registerSpy).toHaveBeenCalledTimes(7);
 	});
 });

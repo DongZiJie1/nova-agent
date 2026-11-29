@@ -111,7 +111,7 @@ export function createReadMemoryToolDefinition(
 		name: "read_memory",
 		label: "read_memory",
 		description:
-			"Read one stored long-term memory item in full: a fact (fact_*) with its provenance and related facts, or a user profile section (section_*) with its content and related facts. Use it after search_memory when the summary is not enough or when the user asks where a memory came from. Never writes; reading a fact merely records a retrieval hit.",
+			"Read one stored long-term memory item in full: a fact (fact_*) with its provenance and related facts, or a user profile section (section_*) with its content and related facts. Use it after search_memory when the summary is not enough or when the user asks where a memory came from. Returns the original fact and related references.",
 		promptSnippet: "Read the full text and source of one stored fact or profile section.",
 		promptGuidelines: [
 			"Use read_memory after search_memory when you need the complete wording, the source session, or the sibling facts around an id.",
@@ -132,7 +132,6 @@ export function createReadMemoryToolDefinition(
 						});
 					}
 					const related = relatedByTopic(store.active(), fact);
-					store.recordRetrieval([fact.id]);
 					return textResult(factText(fact, related), {
 						kind: "fact",
 						factId: fact.id,
