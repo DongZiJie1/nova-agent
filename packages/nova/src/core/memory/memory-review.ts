@@ -362,10 +362,46 @@ function applySuggestionToProfile(store: UserMemoryStore, suggestion: MemorySugg
  */
 export function resolveSuggestion(options: { agentDir: string; suggestionId: string; action: "accept" | "reject" }): {
 	sectionId?: string;
+	factId?: string;
 } {
 	const suggestions = new SuggestionStore(options.agentDir);
 	const suggestion = suggestions.get(options.suggestionId);
 	if (suggestion === undefined) throw new Error(`Suggestion not found: ${options.suggestionId}`);
+
+	if (suggestion.action === "correct_fact" || suggestion.action === "archive_fact") {
+		suggestions.resolve(suggestion.id, options.action === "accept" ? "accepted" : "rejected", {
+			beforeAccept: (current) => {
+				const {
+					correction,
+					previousContent,
+					factIds: [factId],
+				} = current;
+				if (!correction || !previousContent || !factId) throw new Error("Invalid fact correction suggestion");
+				const expected = { text: previousContent, updatedAt: correction.expectedUpdatedAt };
+				const facts = new FactStore(options.agentDir);
+				if (current.action === "archive_fact") {
+					facts.archive(factId, "manual", expected);
+				} else {
+					const result = facts.update(
+						factId,
+						{
+							text: current.proposedContent,
+							source: {
+								sessionId: correction.sessionId,
+								sessionFile: correction.sessionFile ?? "",
+								entryIds: [correction.userEntryId],
+								extractedAt: current.createdAt,
+								model: "user-correction",
+							},
+						},
+						expected,
+					);
+					if (result.action !== "updated") throw new Error("The corrected text conflicts with another fact");
+				}
+			},
+		});
+		return options.action === "accept" ? { factId: suggestion.factIds[0] } : {};
+	}
 
 	if (options.action === "reject") {
 		if (suggestion.status === "rejected") return {};

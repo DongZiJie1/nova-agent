@@ -5,15 +5,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { type LifecycleEvent, LifecycleHooks } from "../../src/core/lifecycle-hooks.ts";
 import type { ExtractionCompletion } from "../../src/core/memory/fact-extraction.ts";
+import { loadFactPreload } from "../../src/core/memory/fact-preload.ts";
 import { projectRefForCwd } from "../../src/core/memory/fact-schema.ts";
 import { FactStore } from "../../src/core/memory/fact-store.ts";
 import { MEMORY_EXTRACTION_CUSTOM_TYPE, readExtractionMarker } from "../../src/core/memory/memory-marker.ts";
+import { resolveSuggestion } from "../../src/core/memory/memory-review.ts";
 import {
 	MEMORY_RETRIEVAL_CUSTOM_TYPE,
 	MemoryService,
 	type MemorySessionRef,
 } from "../../src/core/memory/memory-service.ts";
 import { type MemorySettings, resolveMemorySettings } from "../../src/core/memory/memory-settings.ts";
+import { SuggestionStore } from "../../src/core/memory/suggestion-store.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { UserMemoryStore } from "../../src/core/user-memory.ts";
 
@@ -224,8 +227,23 @@ describe("MemoryService extraction", () => {
 	});
 
 	it("extracts pending messages, writes facts and the marker, and records the memory write", async () => {
-		const harness = createHarness({ complete: completionReturning([F1]) });
-		const firstId = appendUser(harness.manager, "Which indentation should we use?");
+		const harness = createHarness({
+			complete: async ({ userPrompt }) => {
+				expect(userPrompt).toContain(`[source id: ${firstId}]`);
+				return JSON.stringify({
+					facts: [
+						{
+							text: F1,
+							kind: "preference",
+							importance: 4,
+							confidence: 0.9,
+							sourceEntryIds: [lastId, firstId, "unrecognized"],
+						},
+					],
+				});
+			},
+		});
+		const firstId = appendUser(harness.manager, "Use tabs for TypeScript indentation.");
 		const lastId = appendAssistant(harness.manager, "Use tabs.");
 
 		harness.service.start();
@@ -235,7 +253,7 @@ describe("MemoryService extraction", () => {
 		const facts = harness.store.active();
 		expect(facts).toHaveLength(1);
 		expect(facts[0].text).toBe(F1);
-		expect(facts[0].source.entryIds).toEqual([lastId]);
+		expect(facts[0].source.entryIds).toEqual([firstId]);
 		expect(facts[0].source.sessionId).toBe(harness.manager.getSessionId());
 		expect(facts[0].source.sessionFile).toBe("");
 		expect(facts[0].source.model).toBe("extraction");
@@ -943,6 +961,7 @@ describe("MemoryService after_user_message injection", () => {
 		let systemPrompt = "Original todo: confirm the indentation convention.";
 		let evidenceId: string | undefined;
 		const correction = "Correction: this project uses spaces, not tabs.";
+		const replacement = "Use spaces for TypeScript indentation in this project.";
 		const harness = createHarness({
 			settings: { extraction: { enabled: false } },
 			getSelectionContext: () => ({ systemPrompt }),
@@ -958,7 +977,13 @@ describe("MemoryService after_user_message injection", () => {
 				return JSON.stringify({
 					helpfulIds: [recall.id],
 					corrections: [
-						{ recallId: recall.id, userEntryId: evidenceId, quote: correction },
+						{
+							recallId: recall.id,
+							userEntryId: evidenceId,
+							quote: correction,
+							action: "correct_fact",
+							replacement,
+						},
 						{ recallId: recall.id, userEntryId: evidenceId, quote: "invented user wording" },
 					],
 				});
@@ -988,6 +1013,25 @@ describe("MemoryService after_user_message injection", () => {
 			data: { corrections: [{ factId, userEntryId: evidenceId, quote: correction, importance: 5 }] },
 		});
 		expect(harness.store.get(factId)).toMatchObject({ text: F1, retrievalCount: 0 });
+		const pending = new SuggestionStore(harness.agentDir).list("pending");
+		expect(pending).toMatchObject([
+			{
+				action: "correct_fact",
+				factIds: [factId],
+				previousContent: F1,
+				proposedContent: replacement,
+				correction: { quote: correction, importance: 5 },
+			},
+		]);
+		const accept = { agentDir: harness.agentDir, suggestionId: pending[0].id, action: "accept" } as const;
+		expect(resolveSuggestion(accept)).toEqual({ factId });
+		expect(resolveSuggestion(accept)).toEqual({ factId });
+		expect(harness.store.get(factId)?.text).toBe(replacement);
+		expect(harness.store.get(factId)?.source.entryIds).toEqual([evidenceId]);
+		const preload = loadFactPreload(harness.agentDir, harness.cwd, resolveMemorySettings(undefined));
+		expect(preload?.prompt).toContain(replacement);
+		expect(preload?.prompt).not.toContain(F1);
+		expect(new UserMemoryStore(harness.agentDir).list()).toEqual([]);
 	});
 
 	it("injects nothing for an empty query, another session, or an empty store", async () => {

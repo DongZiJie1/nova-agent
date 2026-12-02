@@ -1,12 +1,11 @@
 /**
- * 晋升建议库：评审产出的画像变更建议，默认等待用户确认后才应用。
+ * 记忆建议库：画像更新和事实纠正均在用户确认后应用。
  *
  * 持久化规则与事实库一致：`<agentDir>/memory/suggestions.json`，目录 0700、文件 0600，
  * `proper-lockfile` 锁 + 临时文件 + rename，空库不创建文件。
  * 版本不是 1 或无法解析时抛 `SuggestionStoreVersionError`，调用方据此降级为“没有建议”。
  *
- * 模型只写建议，从不直接改画像：`create`/`append`/`update` 三种动作都要经过
- * `memory-review.resolveSuggestion` 才会落到 `user-memory.json`。
+ * `memory-review.resolveSuggestion` 根据操作更新画像或事实库。
  */
 
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -17,12 +16,22 @@ import { getAgentDir } from "../../config.ts";
 import { notifyMemoryChanged } from "./memory-events.ts";
 
 export type SuggestionAction = "create" | "append" | "update";
+export type FactCorrectionAction = "correct_fact" | "archive_fact";
 export type SuggestionStatus = "pending" | "accepted" | "rejected";
+
+interface FactCorrectionEvidence {
+	sessionId: string;
+	sessionFile?: string;
+	userEntryId: string;
+	quote: string;
+	expectedUpdatedAt: string;
+	importance: 5;
+}
 
 export interface MemorySuggestion {
 	id: string; // sug_<uuidv7>
 	factIds: string[];
-	action: SuggestionAction;
+	action: SuggestionAction | FactCorrectionAction;
 	targetSectionId?: string;
 	title: string;
 	proposedContent: string;
@@ -32,6 +41,7 @@ export interface MemorySuggestion {
 	status: SuggestionStatus;
 	resolvedAt?: string;
 	appliedSectionId?: string;
+	correction?: FactCorrectionEvidence;
 }
 
 export interface SuggestionState {
@@ -93,7 +103,8 @@ function parseSuggestion(value: unknown): MemorySuggestion | undefined {
 	if (typeof title !== "string" || title.trim().length === 0) return undefined;
 	if (typeof proposedContent !== "string" || proposedContent.trim().length === 0) return undefined;
 	if (typeof createdAt !== "string" || createdAt.length === 0) return undefined;
-	if (!isSuggestionAction(action) || !isSuggestionStatus(status)) return undefined;
+	const correctsFact = action === "correct_fact" || action === "archive_fact";
+	if ((!correctsFact && !isSuggestionAction(action)) || !isSuggestionStatus(status)) return undefined;
 	const factIds = uniqueIds(value.factIds);
 	if (factIds.length === 0) return undefined;
 
@@ -116,6 +127,24 @@ function parseSuggestion(value: unknown): MemorySuggestion | undefined {
 	if (resolvedAt !== undefined) suggestion.resolvedAt = resolvedAt;
 	const appliedSectionId = optionalString(value.appliedSectionId);
 	if (appliedSectionId !== undefined) suggestion.appliedSectionId = appliedSectionId;
+	if (correctsFact) {
+		const evidence = value.correction;
+		if (!isRecord(evidence) || factIds.length !== 1 || previousContent === undefined) return undefined;
+		const sessionId = optionalString(evidence.sessionId);
+		const userEntryId = optionalString(evidence.userEntryId);
+		const quote = optionalString(evidence.quote);
+		const expectedUpdatedAt = optionalString(evidence.expectedUpdatedAt);
+		if (!sessionId || !userEntryId || !quote || !expectedUpdatedAt || evidence.importance !== 5) return undefined;
+		suggestion.correction = {
+			sessionId,
+			sessionFile: optionalString(evidence.sessionFile),
+			userEntryId,
+			quote,
+			expectedUpdatedAt,
+			importance: 5,
+		};
+		return suggestion;
+	}
 	// append/update 没有目标段落就无法应用，按非法条目丢弃。
 	if (suggestion.action !== "create" && suggestion.targetSectionId === undefined) return undefined;
 	return suggestion;
@@ -138,10 +167,13 @@ export function parseSuggestionState(value: unknown): SuggestionState {
 }
 
 /**
- * 去重键：动作 + 目标段落 + 排序后的事实 id。
+ * 画像建议按动作、段落和事实去重，纠正建议按事实和用户消息去重。
  * 同一条建议被二次评审重复产出时返回已有记录，不新增。
  */
-function suggestionKey(input: { action: SuggestionAction; targetSectionId?: string; factIds: string[] }): string {
+function suggestionKey(input: Pick<MemorySuggestion, "action" | "targetSectionId" | "factIds" | "correction">): string {
+	if (input.correction) {
+		return JSON.stringify([input.factIds[0], input.correction.sessionId, input.correction.userEntryId]);
+	}
 	return [input.action, input.targetSectionId ?? "", [...input.factIds].sort().join(",")].join("\u0000");
 }
 
@@ -187,11 +219,13 @@ export class SuggestionStore {
 		action: "created" | "duplicate";
 		suggestion: MemorySuggestion;
 	} {
-		if (!isSuggestionAction(input.action)) throw new Error(`Invalid suggestion action: ${input.action}`);
+		const correctsFact = input.action === "correct_fact" || input.action === "archive_fact";
+		if (!correctsFact && !isSuggestionAction(input.action))
+			throw new Error(`Invalid suggestion action: ${input.action}`);
 		const factIds = uniqueIds(input.factIds);
 		if (factIds.length === 0) throw new Error("Suggestion requires at least one fact id");
 		const targetSectionId = input.targetSectionId?.trim();
-		if (input.action !== "create" && (targetSectionId === undefined || targetSectionId.length === 0)) {
+		if (!correctsFact && input.action !== "create" && !targetSectionId) {
 			throw new Error(`Suggestion action "${input.action}" requires a target section id`);
 		}
 		const title = input.title.trim();
@@ -199,16 +233,9 @@ export class SuggestionStore {
 		if (title.length === 0) throw new Error("Suggestion title must not be empty");
 		if (proposedContent.length === 0) throw new Error("Suggestion content must not be empty");
 
-		const key = suggestionKey({ action: input.action, targetSectionId, factIds });
+		const key = suggestionKey({ ...input, targetSectionId, factIds });
 		return this.withLockedState<{ action: "created" | "duplicate"; suggestion: MemorySuggestion }>((state) => {
-			const duplicate = state.suggestions.find(
-				(existing) =>
-					suggestionKey({
-						action: existing.action,
-						targetSectionId: existing.targetSectionId,
-						factIds: existing.factIds,
-					}) === key,
-			);
+			const duplicate = state.suggestions.find((existing) => suggestionKey(existing) === key);
 			if (duplicate !== undefined) return { changed: false, result: { action: "duplicate", suggestion: duplicate } };
 
 			const suggestion: MemorySuggestion = {
@@ -227,6 +254,10 @@ export class SuggestionStore {
 			}
 			const reason = input.reason?.trim();
 			if (reason !== undefined && reason.length > 0) suggestion.reason = reason;
+			if (correctsFact) {
+				suggestion.correction = input.correction;
+				if (!parseSuggestion(suggestion)) throw new Error("Invalid fact correction suggestion");
+			}
 			state.suggestions.push(suggestion);
 			return { changed: true, result: { action: "created", suggestion } };
 		});
@@ -236,7 +267,14 @@ export class SuggestionStore {
 	 * 标记建议已接受或已拒绝。同一状态重复调用是幂等的；
 	 * 已经以另一种状态结束的建议不允许改写，避免事实状态与建议状态错位。
 	 */
-	resolve(id: string, status: "accepted" | "rejected", patch?: { appliedSectionId?: string }): MemorySuggestion {
+	resolve(
+		id: string,
+		status: "accepted" | "rejected",
+		patch?: {
+			appliedSectionId?: string;
+			beforeAccept?: (suggestion: MemorySuggestion) => void;
+		},
+	): MemorySuggestion {
 		return this.withLockedState((state) => {
 			const suggestion = state.suggestions.find((entry) => entry.id === id);
 			if (suggestion === undefined) throw new Error(`Suggestion not found: ${id}`);
@@ -251,6 +289,7 @@ export class SuggestionStore {
 			if (suggestion.status !== "pending") {
 				throw new Error(`Suggestion already ${suggestion.status}: ${id}`);
 			}
+			if (status === "accepted") patch?.beforeAccept?.(suggestion);
 			const now = new Date().toISOString();
 			suggestion.status = status;
 			suggestion.resolvedAt = now;

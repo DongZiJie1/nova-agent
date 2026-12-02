@@ -93,6 +93,45 @@ function suggestionReply(suggestions: unknown[]): string {
 	return JSON.stringify({ suggestions });
 }
 
+it.each(["accept", "reject", "stale"] as const)("handles a fact archive suggestion when %s", (scenario) => {
+	const ws = workspace();
+	const fact = addFact(ws, "Use the old publishing workflow.");
+	const proposed = {
+		action: "archive_fact",
+		factIds: [fact.id],
+		title: "Archive obsolete workflow",
+		previousContent: fact.text,
+		proposedContent: "Archive the old workflow",
+		correction: {
+			sessionId: "session_a",
+			userEntryId: "entry_a",
+			quote: "The old publishing workflow has been retired.",
+			expectedUpdatedAt: fact.updatedAt,
+			importance: 5,
+		},
+	} as const;
+	const { suggestion } = ws.suggestions.add({ ...proposed, factIds: [fact.id] });
+	expect(ws.suggestions.add({ ...proposed, factIds: [fact.id] })).toMatchObject({
+		action: "duplicate",
+		suggestion: { id: suggestion.id },
+	});
+	const resolve = () =>
+		resolveSuggestion({
+			agentDir: ws.agentDir,
+			suggestionId: suggestion.id,
+			action: scenario === "reject" ? "reject" : "accept",
+		});
+	if (scenario === "stale") {
+		ws.store.update(fact.id, { text: "Use the new publishing workflow." });
+		expect(resolve).toThrow("The fact changed");
+		expect(ws.suggestions.get(suggestion.id)?.status).toBe("pending");
+	} else {
+		resolve();
+		expect(ws.suggestions.get(suggestion.id)?.status).toBe(scenario === "accept" ? "accepted" : "rejected");
+	}
+	expect(ws.store.active().some(({ id }) => id === fact.id)).toBe(scenario !== "accept");
+});
+
 function createSuggestion(factIds: string[], overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	return {
 		action: "create",

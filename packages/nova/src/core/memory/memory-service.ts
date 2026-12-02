@@ -98,15 +98,6 @@ function emptyResult(): RunExtractionResult {
 	return { ran: false, created: 0, merged: 0, duplicates: 0, conflicts: 0, factIds: [] };
 }
 
-/** 区间内最后一条 assistant 消息的 id；没有 assistant 消息时返回 undefined。 */
-function lastAssistantEntryId(entries: SessionEntry[]): string | undefined {
-	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry.type === "message" && entry.message.role === "assistant") return entry.id;
-	}
-	return undefined;
-}
-
 /** `FactStore` 的路径固定为 `<agentDir>/memory/facts.json`，据此还原画像目录，避免给执行器加参数。 */
 function agentDirForStore(store: FactStore): string {
 	return dirname(dirname(store.path));
@@ -212,7 +203,7 @@ export async function runExtraction(options: RunExtractionOptions): Promise<RunE
 	const source: FactSource = {
 		sessionFile: options.manager.getSessionFile() ?? "",
 		sessionId: options.manager.getSessionId(),
-		entryIds: [lastAssistantEntryId(pending) ?? throughEntryId],
+		entryIds: [],
 		extractedAt: new Date().toISOString(),
 		model: options.modelLabel,
 	};
@@ -574,6 +565,7 @@ export class MemoryService {
 							manager: this.options.session.sessionManager,
 							branch: idleBranch,
 							store: this.options.store,
+							suggestions: new SuggestionStore(this.options.agentDir),
 							complete: this.options.complete,
 							maxInputChars: this.options.settings.extraction.maxInputChars,
 							signal: controller.signal,

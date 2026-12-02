@@ -664,6 +664,10 @@ function runSuggestionAction(
 			context.write(`Rejected ${id}`);
 			return;
 		}
+		if (result.factId !== undefined) {
+			context.write(`Applied ${id} to fact ${result.factId}`);
+			return;
+		}
 		context.write(
 			result.sectionId === undefined ? `Promoted ${id}` : `Promoted ${id} into section ${result.sectionId}`,
 		);

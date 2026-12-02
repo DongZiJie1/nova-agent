@@ -14,7 +14,6 @@ import type { ToolDefinition } from "../../extensions/types.ts";
 import { SettingsManager } from "../../settings-manager.ts";
 import { computeProjectKey, type FactApplicability } from "../fact-schema.ts";
 import { type FactDraft, FactStore, SensitiveFactError } from "../fact-store.ts";
-import { lastMessageEntryId } from "../memory-marker.ts";
 
 const MAX_WRITES_PER_SESSION = 20;
 
@@ -132,7 +131,10 @@ export function createRememberToolDefinition(
 			}
 
 			const applicability: FactApplicability = input.applicability ?? "universal";
-			const lastEntryId = lastMessageEntryId(ctx.sessionManager.getBranch());
+			const lastEntryId = ctx.sessionManager
+				.getBranch()
+				.reverse()
+				.find((entry) => entry.type === "message" && entry.message.role === "user")?.id;
 			const draft: FactDraft = {
 				text: input.text,
 				applicability,
