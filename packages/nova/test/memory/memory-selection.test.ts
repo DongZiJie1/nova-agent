@@ -40,6 +40,27 @@ describe("memory selection", () => {
 		expect(complete).not.toHaveBeenCalled();
 	});
 
+	it("uses loaded context on the first turn and excludes preloaded facts", async () => {
+		const systemContext = "Current working directory: /project\n<preloaded_facts>recent decision</preloaded_facts>";
+		const complete = vi.fn(async () => JSON.stringify({ ids: [second.id, first.id] }));
+		expect(
+			await selectMemoryCandidates({
+				...options,
+				context: "",
+				systemContext,
+				preloadedIds: new Set([second.id]),
+				candidates: [first, second],
+				complete,
+			}),
+		).toEqual([first]);
+		expect(complete).toHaveBeenCalledWith(
+			expect.objectContaining({
+				systemPrompt: expect.stringContaining(JSON.stringify(systemContext)),
+				userPrompt: JSON.stringify({ conversation: "", request: options.query, candidates: [first] }),
+			}),
+		);
+	});
+
 	it("aborts a timed-out request without selecting any facts", async () => {
 		const complete = vi.fn<Parameters<typeof selectMemoryCandidates>[0]["complete"]>(
 			() => new Promise<string>(() => {}),

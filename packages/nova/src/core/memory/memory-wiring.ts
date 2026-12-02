@@ -106,12 +106,14 @@ export function createMemoryServiceForSession(options: {
 		settings,
 		store: options.store ?? new FactStore(options.agentDir),
 		complete,
+		getSelectionContext: () => options.session.memorySelectionContext,
 		completeSelection: async (input) => {
 			const { session } = options;
 			const model = session.model;
 			if (!model) return '{"ids":[]}';
 			return createExtractionCompletion({
 				model,
+				cacheSessionId: `${session.sessionManager.getSessionId()}-memory-selection`,
 				timeoutMs: settings.facts.selectionTimeoutMs,
 				resolveAuth: () => resolveCompletionAuth(session, model),
 			})(input);

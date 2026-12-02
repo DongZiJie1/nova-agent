@@ -291,6 +291,7 @@ export interface MemoryServiceOptions {
 	complete: ExtractionCompletion;
 	completeSelection?: ExtractionCompletion;
 	getExtractionPrefix?: () => ExtractionPrefix | undefined;
+	getSelectionContext?: () => { systemPrompt: string; preloadedIds?: ReadonlySet<string> };
 	hooks?: LifecycleHooks;
 }
 
@@ -450,6 +451,7 @@ export class MemoryService {
 		this.turnsSinceRetrieval = 0;
 		this.pendingQueries = [];
 
+		const loadedContext = this.options.getSelectionContext?.();
 		const facts = await selectFactsForQuery({
 			store: this.options.store,
 			query,
@@ -457,6 +459,8 @@ export class MemoryService {
 			settings: this.options.settings,
 			complete: this.options.completeSelection ?? this.options.complete,
 			context: currentMemoryContext(context.session.sessionManager),
+			systemContext: loadedContext?.systemPrompt,
+			preloadedIds: loadedContext?.preloadedIds,
 			signal: context.signal,
 		});
 		if (facts.length === 0) return undefined;

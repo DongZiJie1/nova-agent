@@ -27,6 +27,7 @@ import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import { type FactPreload, loadFactPreload } from "./core/memory/fact-preload.ts";
 import { startMemoryCompensation, startMemoryForSession } from "./core/memory/memory-wiring.ts";
 import { resolveCliModel, resolveModelScope, type ScopedModel } from "./core/model-resolver.ts";
 import type { ModelRuntime } from "./core/model-runtime.ts";
@@ -799,8 +800,18 @@ export async function main(args: string[], options?: MainOptions) {
 			}
 		}
 
+		const baseMemorySettings = runtimeSettingsManager.getMemorySettings();
+		let factPreload: FactPreload | undefined;
+		if (!persistent) {
+			try {
+				factPreload = loadFactPreload(agentDir, cwd, baseMemorySettings);
+			} catch (error) {
+				diagnostics.push({ type: "warning", message: `Memory preload failed: ${String(error)}` });
+			}
+		}
 		const created = await createAgentSessionFromServices({
 			services,
+			factPreload,
 			sessionManager,
 			sessionStartEvent,
 			model: sessionOptions.model,
@@ -818,7 +829,6 @@ export async function main(args: string[], options?: MainOptions) {
 		}
 
 		// Memory extraction runs in the background: setup never throws and never blocks session startup.
-		const baseMemorySettings = runtimeSettingsManager.getMemorySettings();
 		const memorySettings = persistent
 			? {
 					...baseMemorySettings,

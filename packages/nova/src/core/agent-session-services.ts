@@ -62,6 +62,7 @@ export interface CreateAgentSessionFromServicesOptions {
 	noTools?: CreateAgentSessionOptions["noTools"];
 	customTools?: ToolDefinition[];
 	toolPermissionMode?: CreateAgentSessionOptions["toolPermissionMode"];
+	factPreload?: CreateAgentSessionOptions["factPreload"];
 }
 
 /**
@@ -217,5 +218,6 @@ export async function createAgentSessionFromServices(
 		customTools: options.customTools,
 		sessionStartEvent: options.sessionStartEvent,
 		toolPermissionMode: options.toolPermissionMode,
+		factPreload: options.factPreload,
 	});
 }
