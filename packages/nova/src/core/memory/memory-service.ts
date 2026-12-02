@@ -37,7 +37,12 @@ import { appendExtractionMarker, readExtractionMarker, selectPendingEntries } fr
 import { reviewFacts } from "./memory-review.ts";
 import { currentMemoryContext, selectFactsForQuery } from "./memory-selection.ts";
 import type { ResolvedMemorySettings } from "./memory-settings.ts";
-import { assessHelpfulRecalls, initializeRecallAssessment, MEMORY_RETRIEVAL_CUSTOM_TYPE } from "./recall-assessment.ts";
+import {
+	assessHelpfulRecalls,
+	initializeRecallAssessment,
+	MEMORY_RETRIEVAL_CUSTOM_TYPE,
+	RECALL_CONTEXT_TYPE,
+} from "./recall-assessment.ts";
 import { SuggestionStore } from "./suggestion-store.ts";
 
 /** 注入消息的 custom type；不会被当成普通用户消息显示。 */
@@ -443,6 +448,18 @@ export class MemoryService {
 		if (!prompt) return undefined;
 		this.clearIdleTimer();
 
+		const loadedContext = this.options.getSelectionContext?.();
+		if (loadedContext?.systemPrompt && this.options.settings.extraction.idleMinutes > 0) {
+			const manager = context.session.sessionManager;
+			const previous = manager
+				.getBranch()
+				.reverse()
+				.find((entry) => entry.type === "custom" && entry.customType === RECALL_CONTEXT_TYPE);
+			if (previous?.type !== "custom" || previous.data !== loadedContext.systemPrompt) {
+				manager.appendCustomEntry(RECALL_CONTEXT_TYPE, loadedContext.systemPrompt);
+			}
+		}
+
 		this.pendingQueries.push(prompt);
 		this.turnsSinceRetrieval += 1;
 		if (this.turnsSinceRetrieval < this.options.settings.facts.retrievalInterval) return undefined;
@@ -451,7 +468,6 @@ export class MemoryService {
 		this.turnsSinceRetrieval = 0;
 		this.pendingQueries = [];
 
-		const loadedContext = this.options.getSelectionContext?.();
 		const facts = await selectFactsForQuery({
 			store: this.options.store,
 			query,

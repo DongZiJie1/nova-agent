@@ -59,6 +59,7 @@ interface Harness {
 interface HarnessOptions {
 	complete: ExtractionCompletion;
 	settings?: MemorySettings;
+	getSelectionContext?: () => { systemPrompt: string };
 }
 
 function createHarness(options: HarnessOptions): Harness {
@@ -85,6 +86,7 @@ function createHarness(options: HarnessOptions): Harness {
 		}),
 		store,
 		complete: options.complete,
+		getSelectionContext: options.getSelectionContext,
 		hooks,
 	});
 	services.push(service);
@@ -932,8 +934,60 @@ describe("MemoryService after_user_message injection", () => {
 		await emit(harness.hooks, "agent_idle", harness.session);
 		await vi.advanceTimersByTimeAsync(8 * 60_000);
 		await harness.service.flush();
-		expect(evaluations).toBe(1);
+		expect(evaluations).toBe(2);
 		expect(harness.store.get(usefulId)?.retrievalCount).toBe(1);
+	});
+
+	it("uses the recall-time context and records an explicit later correction with high priority", async () => {
+		vi.useFakeTimers();
+		let systemPrompt = "Original todo: confirm the indentation convention.";
+		let evidenceId: string | undefined;
+		const correction = "Correction: this project uses spaces, not tabs.";
+		const harness = createHarness({
+			settings: { extraction: { enabled: false } },
+			getSelectionContext: () => ({ systemPrompt }),
+			complete: async (input) => {
+				if (!input.systemPrompt.startsWith("Assess")) return chooseCandidates(input);
+				const { recalls, contextSnapshots } = JSON.parse(input.userPrompt);
+				const [recall] = recalls;
+				if (!evidenceId) {
+					expect(contextSnapshots[recall.contextId]).toBe("Original todo: confirm the indentation convention.");
+					return JSON.stringify({ helpfulIds: [], corrections: [] });
+				}
+				expect(recall.eligibleForCredit).toBe(false);
+				return JSON.stringify({
+					helpfulIds: [recall.id],
+					corrections: [
+						{ recallId: recall.id, userEntryId: evidenceId, quote: correction },
+						{ recallId: recall.id, userEntryId: evidenceId, quote: "invented user wording" },
+					],
+				});
+			},
+		});
+		const factId = seedFact(harness.store, F1);
+		harness.service.start();
+		const session = harness.session as unknown as AgentSession;
+		const [message] = await harness.hooks.emitAfterUserMessage(session, "What indentation do we use?");
+		appendUser(harness.manager, "What indentation do we use?");
+		harness.manager.appendCustomMessageEntry(MEMORY_RETRIEVAL_CUSTOM_TYPE, messageText(message!), true);
+		appendAssistant(harness.manager, "Tabs.");
+		systemPrompt = "Changed todo: update the formatting guide.";
+		await emit(harness.hooks, "agent_idle", harness.session);
+		await vi.advanceTimersByTimeAsync(8 * 60_000);
+		await harness.service.flush();
+
+		await harness.hooks.emitAfterUserMessage(session, correction);
+		evidenceId = appendUser(harness.manager, correction);
+		appendAssistant(harness.manager, "Understood.");
+		await emit(harness.hooks, "agent_idle", harness.session);
+		await vi.advanceTimersByTimeAsync(8 * 60_000);
+		await harness.service.flush();
+
+		expect(harness.manager.getBranch().at(-1)).toMatchObject({
+			customType: "nova.memory_recall_assessment",
+			data: { corrections: [{ factId, userEntryId: evidenceId, quote: correction, importance: 5 }] },
+		});
+		expect(harness.store.get(factId)).toMatchObject({ text: F1, retrievalCount: 0 });
 	});
 
 	it("injects nothing for an empty query, another session, or an empty store", async () => {
