@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe("todoPrompt", () => {
-	it("loads only the first 50 in list order and truncates descriptions like todo list", () => {
+	it("loads every todo and progress entry in list order with shorter text", () => {
 		const directory = mkdtempSync(join(tmpdir(), "nova-todo-prompt-"));
 		directories.push(directory);
 		const items = Array.from({ length: 51 }, (_, index) => ({
@@ -22,13 +22,13 @@ describe("todoPrompt", () => {
 				{
 					id: `progress_${index}_a`,
 					at: "2026-09-01T00:00:00.000Z",
-					content: "private full checkpoint",
+					content: "first checkpoint",
 					source: "user",
 				},
 				{
 					id: `progress_${index}_b`,
 					at: "2026-09-02T00:00:00.000Z",
-					content: `latest checkpoint ${index} ${"y".repeat(300)}`,
+					content: "y".repeat(300),
 					source: "agent",
 					percent: 50,
 				},
@@ -42,14 +42,18 @@ describe("todoPrompt", () => {
 		}));
 		writeFileSync(join(directory, "todos.json"), JSON.stringify({ version: 1, items }));
 		const prompt = todoPrompt(directory);
-		expect(prompt).toContain("first 50 of 51 todos");
-		expect(prompt).toContain("todo_50");
-		expect(prompt).not.toContain('"id":"todo_0"');
-		expect(prompt).toContain(`${"x".repeat(600)}…`);
-		// Only the latest checkpoint snippet is preloaded; the full timeline needs todo get.
-		expect(prompt).not.toContain("private full checkpoint");
-		expect(prompt).toContain("latest checkpoint");
-		expect(prompt).toContain("progressCount");
+		expect(prompt).toContain("all 51 todos");
+		const summaries = JSON.parse(prompt!.split("\n")[2]);
+		expect(summaries.map((todo: { id: string }) => todo.id)).toEqual(items.map((todo) => todo.id).reverse());
+		expect(summaries[0]).toMatchObject({
+			description: `${"x".repeat(200)}…`,
+			progressCount: 2,
+			latestProgress: { id: "progress_50_b", content: `${"y".repeat(50)}…`, percent: 50 },
+			progress: [
+				{ id: "progress_50_a", content: "first checkpoint", source: "user" },
+				{ id: "progress_50_b", content: `${"y".repeat(50)}…`, source: "agent", percent: 50 },
+			],
+		});
 	});
 
 	it("omits an empty todo list", () => {
