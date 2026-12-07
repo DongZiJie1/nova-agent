@@ -3,8 +3,10 @@ import type { AgentSession } from "./agent-session.ts";
 export type LifecycleEvent =
 	| "session_start"
 	| "after_user_message"
+	| "user_input"
 	| "turn_end"
 	| "agent_idle"
+	| "session_idle_timeout"
 	| "before_compaction"
 	| "session_end";
 

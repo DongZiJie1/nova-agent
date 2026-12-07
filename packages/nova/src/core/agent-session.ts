@@ -106,6 +106,7 @@ import {
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { type RevertFileChangeOptions, revertFileChange } from "./file-change-reverter.ts";
 import { lifecycleHooks } from "./lifecycle-hooks.ts";
+import type { FactPreload } from "./memory/fact-preload.ts";
 import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
@@ -229,6 +230,9 @@ export interface AgentSessionConfig {
 	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 	/** Resource loader for extensions, skills, prompts, themes, context files, and system prompt */
 	resourceLoader: ResourceLoader;
+	/** Storage directory used by built-in memory tools. */
+	agentDir?: string;
+	factPreload?: FactPreload;
 	/** SDK custom tools registered outside extensions */
 	customTools?: ToolDefinition[];
 	/** Canonical model/auth runtime used by coding-agent internals. */
@@ -444,6 +448,8 @@ export class AgentSession {
 	private _toolPermissionManager: ToolPermissionManager;
 	private _rpcPermissionBridgeEnabled = false;
 	private _pendingToolPermissions = new Map<string, (allowed: boolean) => void>();
+	private readonly memoryAgentDir?: string;
+	private readonly factPreload?: FactPreload;
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	private _sessionStartEvent: SessionStartEvent;
 	private _extensionUIContext?: ExtensionUIContext;
@@ -486,6 +492,8 @@ export class AgentSession {
 			timeoutMs: config.toolPermissionTimeoutMs,
 		});
 		this._baseToolsOverride = config.baseToolsOverride;
+		this.memoryAgentDir = config.agentDir;
+		this.factPreload = config.factPreload;
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
 
 		// Always subscribe to agent events for internal handling
@@ -1144,6 +1152,10 @@ export class AgentSession {
 		return this.agent.state.systemPrompt;
 	}
 
+	get memorySelectionContext(): { systemPrompt: string; preloadedIds?: ReadonlySet<string> } {
+		return { systemPrompt: this._baseSystemPrompt, preloadedIds: this.factPreload?.ids };
+	}
+
 	/** Safely reverse one file's recorded patches against its current content. */
 	async revertFileChange(options: RevertFileChangeOptions): Promise<void> {
 		await revertFileChange(this._cwd, options);
@@ -1349,6 +1361,7 @@ export class AgentSession {
 		this._baseSystemPromptOptions = {
 			cwd: this._cwd,
 			skills: loadedSkills,
+			preloadedFacts: this.factPreload?.prompt,
 			contextFiles: loadedContextFiles,
 			customPrompt: loaderSystemPrompt,
 			appendSystemPrompt,
@@ -1441,6 +1454,7 @@ export class AgentSession {
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		await this.startLifecycle();
+		await lifecycleHooks.emit("user_input", this);
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
 		let messages: AgentMessage[] | undefined;
@@ -3086,6 +3100,7 @@ export class AgentSession {
 					]),
 				)
 			: createAllToolDefinitions(this._cwd, {
+					agentDir: this.memoryAgentDir,
 					read: { autoResizeImages },
 					bash: {
 						commandPrefix: shellCommandPrefix,

@@ -32,10 +32,12 @@ export interface Fact {
 	confidence: number; // 0-1
 	createdAt: string;
 	updatedAt: string;
-	/** 最近一次使用：显式检索或 prompt 注入。 */
+	/** 最近一次被评估为有帮助的召回。 */
 	lastRetrievedAt?: string;
-	/** 使用次数：显式检索与 prompt 注入共用同一个计数。 */
+	/** 有帮助的召回次数。旧记录保留历史计数。 */
 	retrievalCount: number;
+	/** 已计分的会话轮次，用于跨重试去重。 */
+	creditedRecallTurns?: string[];
 	pinned: boolean;
 	archivedAt?: string;
 	archiveReason?: FactArchiveReason;
@@ -207,6 +209,8 @@ function parseFact(value: unknown): Fact | undefined {
 	if (originProject) fact.originProject = originProject;
 	const supersedes = optionalStringList(value.supersedes);
 	if (supersedes) fact.supersedes = supersedes;
+	const creditedRecallTurns = optionalStringList(value.creditedRecallTurns);
+	if (creditedRecallTurns) fact.creditedRecallTurns = creditedRecallTurns;
 	const lastRetrievedAt = optionalString(value.lastRetrievedAt);
 	if (lastRetrievedAt) fact.lastRetrievedAt = lastRetrievedAt;
 	const archivedAt = optionalString(value.archivedAt);

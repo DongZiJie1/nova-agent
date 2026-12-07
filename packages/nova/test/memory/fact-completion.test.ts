@@ -49,7 +49,9 @@ function neverSettles(): Promise<AssistantMessage> {
 
 function createCompletion(
 	model: Model<Api>,
-	overrides: Partial<Pick<CreateExtractionCompletionOptions, "streamFn" | "resolveAuth" | "timeoutMs">> = {},
+	overrides: Partial<
+		Pick<CreateExtractionCompletionOptions, "streamFn" | "resolveAuth" | "timeoutMs" | "cacheSessionId">
+	> = {},
 ): ExtractionCompletion {
 	return createExtractionCompletion({
 		model,
@@ -91,6 +93,18 @@ describe("createExtractionCompletion", () => {
 		expect(typeof capturedOptions?.sessionId).toBe("string");
 		expect(capturedOptions?.sessionId).not.toBe("");
 		expect(capturedOptions).not.toHaveProperty("temperature");
+	});
+
+	it("reuses the cache session ID across standalone recall requests", async () => {
+		const faux = registerFaux();
+		const respond = (_context: Context, options?: StreamOptions) => {
+			expect(options).toMatchObject({ sessionId: "recall-session", cacheRetention: "short" });
+			return fauxAssistantMessage('{"ids":[]}');
+		};
+		faux.setResponses([respond, respond]);
+		const complete = createCompletion(faux.getModel(), { cacheSessionId: "recall-session" });
+		await expect(complete(requestInput())).resolves.toBe('{"ids":[]}');
+		await expect(complete({ ...requestInput(), userPrompt: "Different request" })).resolves.toBe('{"ids":[]}');
 	});
 
 	it("appends the extraction instruction while preserving the main request prefix and cache routing", async () => {

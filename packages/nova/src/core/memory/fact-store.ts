@@ -81,6 +81,7 @@ export interface FactUpdatePatch {
 	applicability?: FactApplicability;
 	topics?: string[];
 	validUntil?: string;
+	source?: FactSource;
 }
 
 export type AddFactResult =
@@ -287,7 +288,10 @@ export class FactStore {
 			const now = new Date().toISOString();
 			if (best !== undefined && best.similarity >= MERGE_SIMILARITY) {
 				const merged = best.fact;
-				if (charCount(text) > charCount(merged.text)) merged.text = text;
+				if (charCount(text) > charCount(merged.text)) {
+					merged.text = text;
+					merged.source = draft.source;
+				}
 				merged.topics = normalizeTopics([...merged.topics, ...normalizeTopics(draft.topics)]);
 				merged.importance = Math.max(merged.importance, clampImportance(draft.importance));
 				merged.updatedAt = now;
@@ -329,12 +333,12 @@ export class FactStore {
 	/**
 	 * 编辑一条已存在的事实。
 	 *
-	 * 只改 `FactUpdatePatch` 里的字段；`id`/`createdAt`/`source`/`pinned`/`retrievalCount`/
+	 * 只改 `FactUpdatePatch` 里的字段；`id`/`createdAt`/`pinned`/`retrievalCount`/
 	 * `projects`/`originProject`/`supersedes` 一律保留。文本变化时重算去重哈希，
 	 * 与其它活跃事实走和 `add` 相同的重复/冲突判定，但**不合并**：只要归一化文本不完全相同
 	 * 又足够相似，就返回冲突让调用方显式处理。重复与冲突都不写盘、不广播。
 	 */
-	update(id: string, patch: FactUpdatePatch): UpdateFactResult {
+	update(id: string, patch: FactUpdatePatch, expected?: { text: string; updatedAt: string }): UpdateFactResult {
 		const text = patch.text === undefined ? undefined : cleanFactText(patch.text);
 		if (patch.kind !== undefined && !isFactKind(patch.kind)) throw new Error(`Unknown fact kind: ${patch.kind}`);
 		const importance = patch.importance === undefined ? undefined : requireImportance(patch.importance);
@@ -344,6 +348,13 @@ export class FactStore {
 		return this.withLockedState<UpdateFactResult>((state) => {
 			const fact = state.facts.find((entry) => entry.id === id);
 			if (!fact) throw new Error(`Fact not found: ${id}`);
+			if (expected) {
+				if (!isActiveFact(fact)) throw new Error("The fact is no longer active");
+				if (fact.text === text) return { changed: false, result: { action: "updated", fact } };
+				if (fact.text !== expected.text || fact.updatedAt !== expected.updatedAt) {
+					throw new Error("The fact changed after this suggestion was created");
+				}
+			}
 			if (patch.applicability === "project" && (fact.projects === undefined || fact.projects.length === 0)) {
 				throw new Error("Project-scoped facts require at least one project key");
 			}
@@ -371,6 +382,7 @@ export class FactStore {
 
 			const now = new Date().toISOString();
 			if (text !== undefined) fact.text = text;
+			if (patch.source !== undefined) fact.source = patch.source;
 			if (patch.kind !== undefined) fact.kind = patch.kind;
 			if (importance !== undefined) fact.importance = importance;
 			if (patch.applicability !== undefined) fact.applicability = patch.applicability;
@@ -400,9 +412,15 @@ export class FactStore {
 		});
 	}
 
-	archive(id: string, reason: FactArchiveReason): boolean {
+	archive(id: string, reason: FactArchiveReason, expected?: { text: string; updatedAt: string }): boolean {
 		return this.withLockedState((state) => {
 			const fact = state.facts.find((entry) => entry.id === id);
+			if (
+				expected &&
+				(!fact || fact.text !== expected.text || (!fact.archivedAt && fact.updatedAt !== expected.updatedAt))
+			) {
+				throw new Error("The fact changed after this suggestion was created");
+			}
 			if (!fact || fact.archivedAt !== undefined) return { changed: false, result: false };
 			const now = new Date().toISOString();
 			fact.archivedAt = now;
@@ -412,29 +430,27 @@ export class FactStore {
 		});
 	}
 
-	/**
-	 * 记一次使用：显式检索与 prompt 注入共用同一套计数，注入过的事实同样
-	 * 刷新 `lastRetrievedAt`，避免只被自动注入的事实按创建时间衰减沉底。
-	 */
-	recordUsage(ids: string[]): void {
-		const wanted = new Set(ids);
-		if (wanted.size === 0) return;
+	/** Atomically credit useful recalls so replay after a marker write failure is safe. */
+	recordHelpfulRecalls(recalls: ReadonlyMap<string, ReadonlySet<string>>): void {
+		if (recalls.size === 0) return;
 		this.withLockedState((state) => {
-			const now = new Date().toISOString();
 			let changed = false;
+			const now = new Date().toISOString();
 			for (const fact of state.facts) {
-				if (!wanted.has(fact.id)) continue;
-				fact.retrievalCount += 1;
-				fact.lastRetrievedAt = now;
-				changed = true;
+				const turns = recalls.get(fact.id);
+				if (!turns) continue;
+				const credited = new Set(fact.creditedRecallTurns);
+				for (const turn of turns) {
+					if (credited.has(turn)) continue;
+					credited.add(turn);
+					fact.retrievalCount += 1;
+					fact.lastRetrievedAt = now;
+					changed = true;
+				}
+				fact.creditedRecallTurns = [...credited];
 			}
 			return { changed, result: undefined };
 		});
-	}
-
-	/** 显式检索的旧入口，语义等同于 `recordUsage`。 */
-	recordRetrieval(ids: string[]): void {
-		this.recordUsage(ids);
 	}
 
 	prune(options: PruneOptions = {}): { archived: number } {

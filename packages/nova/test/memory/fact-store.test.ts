@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { loadFactPreload } from "../../src/core/memory/fact-preload.ts";
 import type { Fact, FactKind, FactSource } from "../../src/core/memory/fact-schema.ts";
 import {
 	type AddFactResult,
@@ -11,6 +12,8 @@ import {
 	SensitiveFactError,
 	type UpdateFactResult,
 } from "../../src/core/memory/fact-store.ts";
+import { resolveMemorySettings } from "../../src/core/memory/memory-settings.ts";
+import { buildSystemPrompt } from "../../src/core/system-prompt.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const tempDirs: string[] = [];
@@ -93,6 +96,39 @@ function writeState(store: FactStore, facts: Fact[]): void {
 	mkdirSync(dirname(store.path), { recursive: true, mode: 0o700 });
 	writeFileSync(store.path, `${JSON.stringify({ version: 1, facts }, null, "\t")}\n`, "utf8");
 }
+
+it("caps recent and important preload groups, filters project facts, and appends the snapshot after cwd", () => {
+	const cwd = "/workspace/current";
+	const agentDir = createAgentDir();
+	const now = Date.parse("2026-11-29T12:00:00Z");
+	const recent = Array.from({ length: 201 }, (_, index) =>
+		storedFact({
+			createdAt: new Date(now - index * 1000).toISOString(),
+			importance: index === 0 ? 5 : 1,
+			retrievalCount: index === 0 ? 20 : 0,
+		}),
+	);
+	const important = Array.from({ length: 10 }, (_, index) =>
+		storedFact({
+			createdAt: isoFrom(now, 4),
+			importance: 5,
+			retrievalCount: index + 1,
+		}),
+	);
+	const foreign = storedFact({ applicability: "project", projects: ["other-project"], importance: 5 });
+	writeState(createStore(agentDir), [...recent, ...important, foreign]);
+	const snapshot = loadFactPreload(agentDir, cwd, resolveMemorySettings(undefined), now);
+	expect([...snapshot!.ids]).toEqual([
+		...recent.slice(0, 200).map(({ id }) => id),
+		...important
+			.slice(1)
+			.reverse()
+			.map(({ id }) => id),
+	]);
+	expect(buildSystemPrompt({ cwd, preloadedFacts: snapshot?.prompt })).toContain(
+		`Current working directory: ${cwd}\n\n<preloaded_facts>`,
+	);
+});
 
 function fileMode(path: string): number {
 	return statSync(path).mode & 0o777;
@@ -289,14 +325,19 @@ describe("FactStore lifecycle", () => {
 		expect(store.archive(fact.id, "manual")).toBe(false);
 	});
 
-	it("counts retrievals and records the last retrieval time in one write", () => {
+	it("credits helpful recalls once per turn across writes and reloads", () => {
 		const agentDir = createAgentDir();
 		const store = createStore(agentDir);
 		const first = createdFact(store.add(makeDraft("项目使用 pnpm 管理依赖")));
 		const second = createdFact(store.add(makeDraft("周末喜欢徒步旅行")));
 
-		store.recordRetrieval([first.id, second.id]);
-		store.recordRetrieval([first.id, first.id]);
+		store.recordHelpfulRecalls(
+			new Map([
+				[first.id, new Set(["session:1"])],
+				[second.id, new Set(["session:1"])],
+			]),
+		);
+		createStore(agentDir).recordHelpfulRecalls(new Map([[first.id, new Set(["session:1", "session:2"])]]));
 
 		const reloaded = createStore(agentDir).list();
 		const firstAfter = reloaded.find((fact) => fact.id === first.id);
@@ -396,7 +437,7 @@ describe("FactStore update", () => {
 			store.add(makeDraft("项目使用 pnpm 管理依赖", { kind: "decision", importance: 2, topics: ["tooling"] })),
 		);
 		store.setPinned(before.id, true);
-		store.recordRetrieval([before.id]);
+		store.recordHelpfulRecalls(new Map([[before.id, new Set(["session:1"])]]));
 		await delay(5);
 
 		const result = store.update(before.id, { text: "  项目统一使用   pnpm 管理依赖  " });

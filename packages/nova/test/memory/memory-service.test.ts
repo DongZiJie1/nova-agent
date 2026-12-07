@@ -5,15 +5,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { type LifecycleEvent, LifecycleHooks } from "../../src/core/lifecycle-hooks.ts";
 import type { ExtractionCompletion } from "../../src/core/memory/fact-extraction.ts";
+import { loadFactPreload } from "../../src/core/memory/fact-preload.ts";
 import { projectRefForCwd } from "../../src/core/memory/fact-schema.ts";
 import { FactStore } from "../../src/core/memory/fact-store.ts";
 import { MEMORY_EXTRACTION_CUSTOM_TYPE, readExtractionMarker } from "../../src/core/memory/memory-marker.ts";
+import { resolveSuggestion } from "../../src/core/memory/memory-review.ts";
 import {
 	MEMORY_RETRIEVAL_CUSTOM_TYPE,
 	MemoryService,
 	type MemorySessionRef,
 } from "../../src/core/memory/memory-service.ts";
 import { type MemorySettings, resolveMemorySettings } from "../../src/core/memory/memory-settings.ts";
+import { SuggestionStore } from "../../src/core/memory/suggestion-store.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { UserMemoryStore } from "../../src/core/user-memory.ts";
 
@@ -59,6 +62,7 @@ interface Harness {
 interface HarnessOptions {
 	complete: ExtractionCompletion;
 	settings?: MemorySettings;
+	getSelectionContext?: () => { systemPrompt: string };
 }
 
 function createHarness(options: HarnessOptions): Harness {
@@ -85,6 +89,7 @@ function createHarness(options: HarnessOptions): Harness {
 		}),
 		store,
 		complete: options.complete,
+		getSelectionContext: options.getSelectionContext,
 		hooks,
 	});
 	services.push(service);
@@ -192,9 +197,53 @@ function abortableCompletion(): { complete: ExtractionCompletion; calls(): numbe
 }
 
 describe("MemoryService extraction", () => {
+	it("automatically extracts global Agent experience after one task turn", async () => {
+		const prompts: string[] = [];
+		const harness = createHarness({
+			settings: { extraction: { checkpointTurns: 1, minUserTurns: 1 } },
+			complete: async (input) => {
+				prompts.push(input.systemPrompt);
+				return JSON.stringify({
+					facts: [
+						factPayload("Review database rollback error paths before approval", {
+							applicability: "project",
+							projects: [projectRefForCwd(harness.cwd).key],
+						}),
+					],
+				});
+			},
+		});
+		harness.manager.appendCustomEntry("persistent_agent", { id: "reviewer" });
+		appendUser(harness.manager, "Review the rollback change");
+		appendAssistant(harness.manager, "The rollback error path needs cleanup");
+		harness.service.start();
+		await harness.hooks.emit("turn_end", harness.session as unknown as AgentSession);
+		await harness.service.flush();
+		expect(prompts[0]).toContain("reusable working lessons");
+		expect(harness.store.active()).toHaveLength(1);
+		expect(harness.store.active()[0].applicability).toBe("transferable");
+		expect(harness.store.active()[0].projects).toBeUndefined();
+		expect(harness.session.writes).toBe(1);
+	});
+
 	it("extracts pending messages, writes facts and the marker, and records the memory write", async () => {
-		const harness = createHarness({ complete: completionReturning([F1]) });
-		const firstId = appendUser(harness.manager, "Which indentation should we use?");
+		const harness = createHarness({
+			complete: async ({ userPrompt }) => {
+				expect(userPrompt).toContain(`[source id: ${firstId}]`);
+				return JSON.stringify({
+					facts: [
+						{
+							text: F1,
+							kind: "preference",
+							importance: 4,
+							confidence: 0.9,
+							sourceEntryIds: [lastId, firstId, "unrecognized"],
+						},
+					],
+				});
+			},
+		});
+		const firstId = appendUser(harness.manager, "Use tabs for TypeScript indentation.");
 		const lastId = appendAssistant(harness.manager, "Use tabs.");
 
 		harness.service.start();
@@ -204,7 +253,7 @@ describe("MemoryService extraction", () => {
 		const facts = harness.store.active();
 		expect(facts).toHaveLength(1);
 		expect(facts[0].text).toBe(F1);
-		expect(facts[0].source.entryIds).toEqual([lastId]);
+		expect(facts[0].source.entryIds).toEqual([firstId]);
 		expect(facts[0].source.sessionId).toBe(harness.manager.getSessionId());
 		expect(facts[0].source.sessionFile).toBe("");
 		expect(facts[0].source.model).toBe("extraction");
@@ -689,7 +738,7 @@ describe("MemoryService hooks", () => {
 		await emit(harness.hooks, "agent_idle", harness.session);
 		await vi.advanceTimersByTimeAsync(7 * 60_000);
 		// A new turn means the user is still active; the scheduled idle work is dropped.
-		await emit(harness.hooks, "turn_end", harness.session);
+		await emit(harness.hooks, "user_input", harness.session);
 		await vi.advanceTimersByTimeAsync(5 * 60_000);
 		await harness.service.flush();
 
@@ -789,7 +838,7 @@ describe("MemoryService hooks", () => {
 });
 
 describe("MemoryService after_user_message injection", () => {
-	/** 12 条互不相似的事实，足够触发选择模型（活跃事实 > 10）。 */
+	/** 用于多候选召回的事实。 */
 	const SEEDS = [
 		"Release builds must run the offline script",
 		"Dependencies stay pinned to exact versions",
@@ -827,10 +876,14 @@ describe("MemoryService after_user_message injection", () => {
 		return message.content[0]?.text ?? "";
 	}
 
+	const chooseCandidates: ExtractionCompletion = async ({ userPrompt }) => {
+		const { candidates } = JSON.parse(userPrompt) as { candidates: Array<{ id: string }> };
+		return JSON.stringify({ ids: candidates.slice(0, 2).map(({ id }) => id) });
+	};
+
 	it("injects the selected facts as a tagged custom message without repeating the same ids", async () => {
 		const harness = createHarness({
-			settings: { facts: { selection: "score" } },
-			complete: async () => "{}",
+			complete: chooseCandidates,
 		});
 		const firstId = seedFact(harness.store, F1);
 		const secondId = seedFact(harness.store, F2);
@@ -849,48 +902,136 @@ describe("MemoryService after_user_message injection", () => {
 		expect(text).toContain(firstId);
 		expect(text).toContain(secondId);
 
-		// 两条记忆都已经注入过：候选被剔除，第二轮不再返回消息。
+		harness.manager.appendCustomMessageEntry(MEMORY_RETRIEVAL_CUSTOM_TYPE, text, true);
 		expect(await harness.hooks.emitAfterUserMessage(session, "Another question")).toEqual([]);
 	});
 
-	it("counts injected facts as usage so they keep their recency", async () => {
+	it("credits only useful recalls after idle and processes new slices on resume", async () => {
+		vi.useFakeTimers();
+		let evaluations = 0;
 		const harness = createHarness({
-			settings: { facts: { selection: "score" } },
-			complete: async () => "{}",
+			settings: { extraction: { enabled: false } },
+			complete: async (input) => {
+				if (!input.systemPrompt.startsWith("Assess")) return chooseCandidates(input);
+				evaluations += 1;
+				const { recalls } = JSON.parse(input.userPrompt) as {
+					recalls: Array<{ id: string; factId: string; text: string }>;
+				};
+				expect(recalls).toHaveLength(2);
+				const useful = recalls.find(({ text }) => text === F1);
+				return JSON.stringify({ helpfulIds: [useful?.id, useful?.id, "invalid"] });
+			},
 		});
-		const id = seedFact(harness.store, F1);
+		const usefulId = seedFact(harness.store, F1);
+		const unusedId = seedFact(harness.store, F2);
 		harness.service.start();
+		const session = harness.session as unknown as AgentSession;
+		const [message] = await harness.hooks.emitAfterUserMessage(session, "Which indentation do we use?");
+		appendUser(harness.manager, "Which indentation do we use?");
+		harness.manager.appendCustomMessageEntry(MEMORY_RETRIEVAL_CUSTOM_TYPE, messageText(message!), true);
+		harness.manager.appendMessage({
+			role: "toolResult",
+			toolName: "read_memory",
+			toolCallId: "read-recalled-fact",
+			content: [{ type: "text", text: `- [${usefulId}] ${F1}` }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		appendAssistant(harness.manager, "We use tabs.");
+		expect(harness.store.get(usefulId)?.retrievalCount).toBe(0);
 
-		const messages = await harness.hooks.emitAfterUserMessage(
-			harness.session as unknown as AgentSession,
-			"Which indentation do we use?",
-		);
-		expect(messages).toHaveLength(1);
+		await emit(harness.hooks, "agent_idle", harness.session);
+		await vi.advanceTimersByTimeAsync(8 * 60_000);
+		await harness.service.flush();
+		expect(harness.store.get(usefulId)?.retrievalCount).toBe(1);
+		expect(harness.store.get(usefulId)?.lastRetrievedAt).toBeDefined();
+		expect(harness.store.get(unusedId)?.retrievalCount).toBe(0);
 
-		const stored = harness.store.get(id);
-		expect(stored?.retrievalCount).toBe(1);
-		expect(stored?.lastRetrievedAt).toBeDefined();
+		appendUser(harness.manager, "Let's discuss a different topic.");
+		appendAssistant(harness.manager, "Sure.");
+		await emit(harness.hooks, "agent_idle", harness.session);
+		await vi.advanceTimersByTimeAsync(8 * 60_000);
+		await harness.service.flush();
+		expect(evaluations).toBe(2);
+		expect(harness.store.get(usefulId)?.retrievalCount).toBe(1);
 	});
 
-	it("still injects when recording usage fails", async () => {
+	it("uses the recall-time context and records an explicit later correction with high priority", async () => {
+		vi.useFakeTimers();
+		let systemPrompt = "Original todo: confirm the indentation convention.";
+		let evidenceId: string | undefined;
+		const correction = "Correction: this project uses spaces, not tabs.";
+		const replacement = "Use spaces for TypeScript indentation in this project.";
 		const harness = createHarness({
-			settings: { facts: { selection: "score" } },
-			complete: async () => "{}",
+			settings: { extraction: { enabled: false } },
+			getSelectionContext: () => ({ systemPrompt }),
+			complete: async (input) => {
+				if (!input.systemPrompt.startsWith("Assess")) return chooseCandidates(input);
+				const { recalls, contextSnapshots } = JSON.parse(input.userPrompt);
+				const [recall] = recalls;
+				if (!evidenceId) {
+					expect(contextSnapshots[recall.contextId]).toBe("Original todo: confirm the indentation convention.");
+					return JSON.stringify({ helpfulIds: [], corrections: [] });
+				}
+				expect(recall.eligibleForCredit).toBe(false);
+				return JSON.stringify({
+					helpfulIds: [recall.id],
+					corrections: [
+						{
+							recallId: recall.id,
+							userEntryId: evidenceId,
+							quote: correction,
+							action: "correct_fact",
+							replacement,
+						},
+						{ recallId: recall.id, userEntryId: evidenceId, quote: "invented user wording" },
+					],
+				});
+			},
 		});
-		seedFact(harness.store, F1);
+		const factId = seedFact(harness.store, F1);
 		harness.service.start();
-		vi.spyOn(FactStore.prototype, "recordUsage").mockImplementation(() => {
-			throw new Error("facts.json is read-only");
-		});
-		const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+		const session = harness.session as unknown as AgentSession;
+		const [message] = await harness.hooks.emitAfterUserMessage(session, "What indentation do we use?");
+		appendUser(harness.manager, "What indentation do we use?");
+		harness.manager.appendCustomMessageEntry(MEMORY_RETRIEVAL_CUSTOM_TYPE, messageText(message!), true);
+		appendAssistant(harness.manager, "Tabs.");
+		systemPrompt = "Changed todo: update the formatting guide.";
+		await emit(harness.hooks, "agent_idle", harness.session);
+		await vi.advanceTimersByTimeAsync(8 * 60_000);
+		await harness.service.flush();
 
-		const messages = await harness.hooks.emitAfterUserMessage(
-			harness.session as unknown as AgentSession,
-			"indentation?",
-		);
-		expect(messages).toHaveLength(1);
-		expect(messageText(messages[0]!)).toContain(F1);
-		expect(consoleError).toHaveBeenCalledWith("[memory:inject]", expect.any(Error));
+		await harness.hooks.emitAfterUserMessage(session, correction);
+		evidenceId = appendUser(harness.manager, correction);
+		appendAssistant(harness.manager, "Understood.");
+		await emit(harness.hooks, "agent_idle", harness.session);
+		await vi.advanceTimersByTimeAsync(8 * 60_000);
+		await harness.service.flush();
+
+		expect(harness.manager.getBranch().at(-1)).toMatchObject({
+			customType: "nova.memory_recall_assessment",
+			data: { corrections: [{ factId, userEntryId: evidenceId, quote: correction, importance: 5 }] },
+		});
+		expect(harness.store.get(factId)).toMatchObject({ text: F1, retrievalCount: 0 });
+		const pending = new SuggestionStore(harness.agentDir).list("pending");
+		expect(pending).toMatchObject([
+			{
+				action: "correct_fact",
+				factIds: [factId],
+				previousContent: F1,
+				proposedContent: replacement,
+				correction: { quote: correction, importance: 5 },
+			},
+		]);
+		const accept = { agentDir: harness.agentDir, suggestionId: pending[0].id, action: "accept" } as const;
+		expect(resolveSuggestion(accept)).toEqual({ factId });
+		expect(resolveSuggestion(accept)).toEqual({ factId });
+		expect(harness.store.get(factId)?.text).toBe(replacement);
+		expect(harness.store.get(factId)?.source.entryIds).toEqual([evidenceId]);
+		const preload = loadFactPreload(harness.agentDir, harness.cwd, resolveMemorySettings(undefined));
+		expect(preload?.prompt).toContain(replacement);
+		expect(preload?.prompt).not.toContain(F1);
+		expect(new UserMemoryStore(harness.agentDir).list()).toEqual([]);
 	});
 
 	it("injects nothing for an empty query, another session, or an empty store", async () => {
@@ -914,7 +1055,7 @@ describe("MemoryService after_user_message injection", () => {
 		expect(await harness.hooks.emitAfterUserMessage(other as unknown as AgentSession, "query")).toEqual([]);
 	});
 
-	it("falls back to scored facts when the selection model fails", async () => {
+	it("does not inject facts when the selection model fails", async () => {
 		const harness = createHarness({
 			complete: async () => {
 				throw new Error("selection model unavailable");
@@ -928,17 +1069,13 @@ describe("MemoryService after_user_message injection", () => {
 			"how should builds run?",
 		);
 
-		expect(messages).toHaveLength(1);
-		const text = messageText(messages[0]!);
-		const injected = text.match(/^- \[fact_/gm) ?? [];
-		expect(injected.length).toBeGreaterThan(0);
-		expect(injected.length).toBeLessThanOrEqual(10);
+		expect(messages).toEqual([]);
 	});
 
 	it("still injects when extraction is disabled", async () => {
 		const harness = createHarness({
-			settings: { extraction: { enabled: false }, facts: { selection: "score" } },
-			complete: async () => "{}",
+			settings: { extraction: { enabled: false } },
+			complete: chooseCandidates,
 		});
 		seedFact(harness.store, F1);
 		harness.service.start();
@@ -967,8 +1104,7 @@ describe("MemoryService after_user_message injection", () => {
 
 	it("retrieves again on the next message and injects only facts that are still new", async () => {
 		const harness = createHarness({
-			settings: { facts: { selection: "score" } },
-			complete: async () => "{}",
+			complete: chooseCandidates,
 		});
 		seedFact(harness.store, F1);
 		harness.service.start();
@@ -978,6 +1114,7 @@ describe("MemoryService after_user_message injection", () => {
 		expect(first).toHaveLength(1);
 		expect(messageText(first[0]!)).toContain(F1);
 
+		harness.manager.appendCustomMessageEntry(MEMORY_RETRIEVAL_CUSTOM_TYPE, messageText(first[0]!), true);
 		// 第二轮前写入一条新事实：默认 interval=1，这条消息要能把它检索出来。
 		const newId = seedFact(harness.store, F3);
 		const second = await harness.hooks.emitAfterUserMessage(session, "how do we write commits?");
@@ -987,15 +1124,30 @@ describe("MemoryService after_user_message injection", () => {
 		expect(text).not.toContain(F1);
 	});
 
+	it("allows recall again after compaction removes a memory from the current context", async () => {
+		const harness = createHarness({ complete: chooseCandidates });
+		const id = seedFact(harness.store, F1);
+		harness.service.start();
+		const session = harness.session as unknown as AgentSession;
+
+		const first = await harness.hooks.emitAfterUserMessage(session, "Which indentation do we use?");
+		expect(first).toHaveLength(1);
+		harness.manager.appendCustomMessageEntry(MEMORY_RETRIEVAL_CUSTOM_TYPE, messageText(first[0]!), true);
+		const kept = harness.manager.appendMessage({ role: "user", content: "New topic", timestamp: Date.now() });
+		harness.manager.appendCompaction("We discussed repository conventions.", kept, 100);
+
+		const second = await harness.hooks.emitAfterUserMessage(session, "Remind me which indentation we use");
+		expect(second).toHaveLength(1);
+		expect(messageText(second[0]!)).toContain(id);
+	});
+
 	it("waits retrievalInterval messages and combines them into one query", async () => {
 		const prompts: string[] = [];
 		const harness = createHarness({
 			settings: { facts: { retrievalInterval: 3 } },
 			complete: async (input) => {
 				prompts.push(input.userPrompt);
-				return JSON.stringify({
-					ids: [...input.userPrompt.matchAll(/^- \[(fact_[^\]]+)\]/gm)].slice(0, 2).map((match) => match[1]),
-				});
+				return chooseCandidates(input);
 			},
 		});
 		for (const seed of SEEDS) seedFact(harness.store, seed);
@@ -1019,13 +1171,12 @@ describe("MemoryService after_user_message injection", () => {
 		expect(await harness.hooks.emitAfterUserMessage(session, "fourth question")).toEqual([]);
 	});
 
-	it("lists ids already injected in the session in the selection prompt", async () => {
+	it("excludes injected ids from candidates while retaining their conversation context", async () => {
 		const prompts: string[] = [];
 		const harness = createHarness({
 			complete: async (input) => {
 				prompts.push(input.userPrompt);
-				const ids = [...input.userPrompt.matchAll(/^- \[(fact_[^\]]+)\]/gm)].map((match) => match[1]!);
-				return JSON.stringify({ ids: ids.slice(0, 2) });
+				return chooseCandidates(input);
 			},
 		});
 		for (const seed of [...SEEDS, "Nightly backups keep thirty days", "Staging uses the same schema"]) {
@@ -1039,15 +1190,14 @@ describe("MemoryService after_user_message injection", () => {
 		const injectedIds = [...messageText(first[0]!).matchAll(/^- \[(fact_[^\]]+)\]/gm)].map((match) => match[1]!);
 		expect(injectedIds).toHaveLength(2);
 
+		harness.manager.appendCustomMessageEntry(MEMORY_RETRIEVAL_CUSTOM_TYPE, messageText(first[0]!), true);
 		const second = await harness.hooks.emitAfterUserMessage(session, "what about alerts?");
 		expect(second).toHaveLength(1);
 		expect(prompts).toHaveLength(2);
-		const prompt = prompts[1]!;
-		expect(prompt).toContain("Already shown earlier in this session");
+		const prompt = JSON.parse(prompts[1]!) as { conversation: string; candidates: Array<{ id: string }> };
 		for (const id of injectedIds) {
-			expect(prompt).toContain(id);
-			// 候选列表里不能再出现这些 id。
-			expect(prompt).not.toMatch(new RegExp(`^- \\[${id}\\]`, "m"));
+			expect(prompt.conversation).toContain(id);
+			expect(prompt.candidates.map((candidate) => candidate.id)).not.toContain(id);
 		}
 	});
 });

@@ -38,10 +38,8 @@ describe("resolveMemorySettings", () => {
 				gateProjectFacts: true,
 				archiveAfterDays: 90,
 				maxActiveFacts: 5000,
-				selection: "query",
 				retrievalInterval: 1,
 				selectionTimeoutMs: 1500,
-				selectionCandidates: 50,
 				promotion: {
 					minHits: 6,
 					minImportance: 4,
@@ -56,7 +54,7 @@ describe("resolveMemorySettings", () => {
 				maxInputChars: 24000,
 				minImportance: 2,
 				maxFactsPerBatch: 8,
-				minUserTurns: 2,
+				minUserTurns: 1,
 				maxFactsPerDay: 30,
 				model: undefined,
 				timeoutMs: 30000,
@@ -120,7 +118,7 @@ describe("resolveMemorySettings", () => {
 		expect(resolved.extraction.maxInputChars).toBe(24000);
 		expect(resolved.extraction.minImportance).toBe(2);
 		expect(resolved.extraction.maxFactsPerBatch).toBe(8);
-		expect(resolved.extraction.minUserTurns).toBe(2);
+		expect(resolved.extraction.minUserTurns).toBe(1);
 		expect(resolved.extraction.maxFactsPerDay).toBe(30);
 		expect(resolved.extraction.timeoutMs).toBe(30000);
 		expect(resolved.extraction.sessionEndFlushMs).toBe(3000);
@@ -140,10 +138,10 @@ describe("resolveMemorySettings", () => {
 	});
 
 	it("requires minUserTurns and minNewFacts to be positive", () => {
-		expect(resolveMemorySettings({ extraction: { minUserTurns: 0 } }).extraction.minUserTurns).toBe(2);
+		expect(resolveMemorySettings({ extraction: { minUserTurns: 0 } }).extraction.minUserTurns).toBe(1);
 		expect(resolveMemorySettings({ extraction: { minUserTurns: 1 } }).extraction.minUserTurns).toBe(1);
-		expect(resolveMemorySettings({ extraction: { minUserTurns: -2 } }).extraction.minUserTurns).toBe(2);
-		expect(resolveRaw({ extraction: { minUserTurns: "3" } }).extraction.minUserTurns).toBe(2);
+		expect(resolveMemorySettings({ extraction: { minUserTurns: -2 } }).extraction.minUserTurns).toBe(1);
+		expect(resolveRaw({ extraction: { minUserTurns: "3" } }).extraction.minUserTurns).toBe(1);
 		expect(resolveMemorySettings({ review: { minNewFacts: 0 } }).review.minNewFacts).toBe(3);
 		expect(resolveMemorySettings({ review: { minNewFacts: -1 } }).review.minNewFacts).toBe(3);
 		expect(resolveRaw({ review: { minNewFacts: "2" } }).review.minNewFacts).toBe(3);
@@ -270,21 +268,6 @@ describe("resolveMemorySettings", () => {
 		expect(resolveMemorySettings({ extraction: { sessionEndFlushMs: -1 } }).extraction.sessionEndFlushMs).toBe(3000);
 	});
 
-	it("defaults fact selection to the query mode", () => {
-		const resolved = resolveMemorySettings({ facts: { maxPromptTokens: 250 } });
-
-		expect(resolved.facts.selection).toBe("query");
-		expect(resolved.facts.selectionTimeoutMs).toBe(1500);
-		expect(resolved.facts.selectionCandidates).toBe(50);
-	});
-
-	it("keeps a valid selection mode and rejects unknown values", () => {
-		expect(resolveMemorySettings({ facts: { selection: "score" } }).facts.selection).toBe("score");
-		expect(resolveMemorySettings({ facts: { selection: "query" } }).facts.selection).toBe("query");
-		expect(resolveRaw({ facts: { selection: "QUERY" } }).facts.selection).toBe("query");
-		expect(resolveRaw({ facts: { selection: true } }).facts.selection).toBe("query");
-	});
-
 	it("clamps selectionTimeoutMs to 100-10000", () => {
 		expect(resolveMemorySettings({ facts: { selectionTimeoutMs: 50 } }).facts.selectionTimeoutMs).toBe(100);
 		expect(resolveMemorySettings({ facts: { selectionTimeoutMs: 100 } }).facts.selectionTimeoutMs).toBe(100);
@@ -292,14 +275,6 @@ describe("resolveMemorySettings", () => {
 		expect(resolveMemorySettings({ facts: { selectionTimeoutMs: 0 } }).facts.selectionTimeoutMs).toBe(1500);
 		expect(resolveMemorySettings({ facts: { selectionTimeoutMs: -1 } }).facts.selectionTimeoutMs).toBe(1500);
 		expect(resolveMemorySettings({ facts: { selectionTimeoutMs: Number.NaN } }).facts.selectionTimeoutMs).toBe(1500);
-	});
-
-	it("clamps selectionCandidates to 10-200", () => {
-		expect(resolveMemorySettings({ facts: { selectionCandidates: 5 } }).facts.selectionCandidates).toBe(10);
-		expect(resolveMemorySettings({ facts: { selectionCandidates: 10 } }).facts.selectionCandidates).toBe(10);
-		expect(resolveMemorySettings({ facts: { selectionCandidates: 500 } }).facts.selectionCandidates).toBe(200);
-		expect(resolveMemorySettings({ facts: { selectionCandidates: 0 } }).facts.selectionCandidates).toBe(50);
-		expect(resolveRaw({ facts: { selectionCandidates: "80" } }).facts.selectionCandidates).toBe(50);
 	});
 
 	it("defaults retrievalInterval to 1 and clamps it to 1-50", () => {
@@ -372,16 +347,14 @@ describe("SettingsManager.getMemorySettings", () => {
 			join(agentDir, "settings.json"),
 			JSON.stringify({
 				memory: {
-					facts: { selection: "score", selectionTimeoutMs: 500, selectionCandidates: 20 },
+					facts: { selectionTimeoutMs: 500 },
 				},
 			}),
 		);
 
 		const resolved = SettingsManager.create(projectDir, agentDir).getMemorySettings();
 
-		expect(resolved.facts.selection).toBe("score");
 		expect(resolved.facts.selectionTimeoutMs).toBe(500);
-		expect(resolved.facts.selectionCandidates).toBe(20);
 	});
 
 	it("applies fallback and clamping rules to values from settings.json", () => {

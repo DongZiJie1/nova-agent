@@ -19,6 +19,7 @@ import { SessionManager } from "../../src/core/session-manager.ts";
 import { ToolPermissionManager } from "../../src/core/tool-permission-manager.ts";
 import { allToolNames, createDefaultActiveToolNames } from "../../src/core/tools/index.ts";
 import { UserMemoryStore } from "../../src/core/user-memory.ts";
+import { selectMatchingTestMemories } from "./memory-test-selection.ts";
 
 const tempDirs: string[] = [];
 const OTHER_PROJECT_KEY = "otherproject";
@@ -44,7 +45,7 @@ afterEach(() => {
 
 /** 只构造工具实际用到的字段，其余用类型断言补齐，避免拖入整个运行时。 */
 function context(sessionManager: SessionManager = SessionManager.inMemory(cwd)): ExtensionContext {
-	return { cwd, sessionManager } as unknown as ExtensionContext;
+	return { cwd, sessionManager, getSystemPrompt: () => "" } as unknown as ExtensionContext;
 }
 
 function resultText(result: { content: Array<{ type: string; text?: string }> }): string {
@@ -74,7 +75,10 @@ async function runRemember(input: RememberToolInput, ctx: ExtensionContext = con
 }
 
 async function runSearch(input: SearchMemoryToolInput, ctx: ExtensionContext = context()) {
-	return createSearchMemoryToolDefinition({ agentDir }).execute("call_search", input, undefined, undefined, ctx);
+	return createSearchMemoryToolDefinition({
+		agentDir,
+		complete: async ({ userPrompt }) => selectMatchingTestMemories(userPrompt),
+	}).execute("call_search", input, undefined, undefined, ctx);
 }
 
 async function runRead(input: ReadMemoryToolInput, ctx: ExtensionContext = context()) {
@@ -205,7 +209,7 @@ describe("remember tool", () => {
 });
 
 describe("search_memory tool", () => {
-	it("matches a Chinese fact, returns its id, and records a retrieval", async () => {
+	it("matches a Chinese fact without granting usage credit", async () => {
 		const fact = seedFact("用户偏好中文回答并保持简洁", {
 			kind: "preference",
 			topics: ["中文", "偏好"],
@@ -220,8 +224,8 @@ describe("search_memory tool", () => {
 		expect(resultText(result)).toContain(fact.id);
 		expect(resultText(result)).toContain("用户偏好中文回答并保持简洁");
 
-		expect(new FactStore(agentDir).get(fact.id)?.retrievalCount).toBe(1);
-		expect(new FactStore(agentDir).get(fact.id)?.lastRetrievedAt).toBeDefined();
+		expect(new FactStore(agentDir).get(fact.id)?.retrievalCount).toBe(0);
+		expect(new FactStore(agentDir).get(fact.id)?.lastRetrievedAt).toBeUndefined();
 	});
 
 	it("hides archived facts by default and returns them with includeArchived", async () => {
@@ -261,6 +265,13 @@ describe("search_memory tool", () => {
 		expect(section.id.startsWith("section_")).toBe(true);
 		expect(resultText(result)).toContain("画像：");
 		expect(resultText(result)).toContain(section.id);
+	});
+
+	it("excludes profile sections already present in the system prompt", async () => {
+		new UserMemoryStore(agentDir).upsertSection(undefined, "协作偏好", "用户偏好中文回答");
+		const ctx = context();
+		ctx.getSystemPrompt = () => new UserMemoryStore(agentDir).toPrompt() ?? "";
+		expect((await runSearch({ query: "中文" }, ctx)).details.sections).toEqual([]);
 	});
 
 	it("filters by applicability, kinds, and limit", async () => {
@@ -312,7 +323,7 @@ describe("read_memory tool", () => {
 		expect(text).toContain("来源文件：/tmp/seed-session.jsonl");
 		expect(text).toContain("seed-entry");
 		expect(text).toContain(related.id);
-		expect(new FactStore(agentDir).get(fact.id)?.retrievalCount).toBe(1);
+		expect(new FactStore(agentDir).get(fact.id)?.retrievalCount).toBe(0);
 	});
 
 	it("returns a profile section's content and related facts", async () => {

@@ -1,7 +1,7 @@
 /**
  * 抽取的模型调用适配：把 `fact-extraction` 的 `complete` 注入点接到真实模型。
  *
- * 独立请求关闭缓存；实时抽取沿用主请求的前缀与缓存路由。
+ * 独立请求默认关闭缓存，自动召回可使用会话级缓存路由，实时抽取沿用主请求的前缀与缓存路由。
  * 成功只返回拼接后的文本；`stopReason` 为 error/aborted、超时或外部取消时抛错，
  * 记录与重试都由上层决定。
  */
@@ -10,6 +10,7 @@ import type { StreamFn } from "@dongzijie1/pi-agent-core";
 import { contentText, uuidv7 } from "@dongzijie1/pi-ai";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@dongzijie1/pi-ai/compat";
 import { completeSimple } from "@dongzijie1/pi-ai/compat";
+import type { ModelRegistry } from "../model-registry.ts";
 import type { ExtractionCompletion } from "./fact-extraction.ts";
 
 export interface CompletionAuth {
@@ -23,6 +24,7 @@ export interface CreateExtractionCompletionOptions {
 	streamFn?: StreamFn;
 	resolveAuth: () => Promise<CompletionAuth>;
 	timeoutMs: number;
+	cacheSessionId?: string;
 }
 
 /** 抽取结果是一段 JSON，1024 输出 token 足够，与主对话预算无关。 */
@@ -57,7 +59,7 @@ function stopReasonError(response: AssistantMessage): Error | undefined {
  * 鉴权在请求前解析一次；超时与外部取消都不依赖 provider 是否支持 signal。
  */
 export function createExtractionCompletion(options: CreateExtractionCompletionOptions): ExtractionCompletion {
-	const { model, streamFn, resolveAuth, timeoutMs } = options;
+	const { model, streamFn, resolveAuth, timeoutMs, cacheSessionId } = options;
 
 	const send = async (
 		context: Context,
@@ -66,7 +68,10 @@ export function createExtractionCompletion(options: CreateExtractionCompletionOp
 		prefixOptions?: SimpleStreamOptions,
 	): Promise<AssistantMessage> => {
 		const requestOptions: SimpleStreamOptions = {
-			...(prefixOptions ?? { cacheRetention: "none", sessionId: uuidv7() }),
+			...(prefixOptions ?? {
+				cacheRetention: cacheSessionId ? "short" : "none",
+				sessionId: cacheSessionId ?? uuidv7(),
+			}),
 			maxTokens: EXTRACTION_MAX_TOKENS,
 			signal,
 			apiKey: auth.apiKey,
@@ -130,4 +135,20 @@ export function createExtractionCompletion(options: CreateExtractionCompletionOp
 			external?.removeEventListener("abort", onAbort);
 		}
 	};
+}
+
+export function createMemorySearchCompletion(
+	model: Model<Api>,
+	registry: ModelRegistry,
+	timeoutMs: number,
+): ExtractionCompletion {
+	return createExtractionCompletion({
+		model,
+		timeoutMs,
+		resolveAuth: async () => {
+			const auth = await registry.getApiKeyAndHeaders(model);
+			if (!auth.ok) throw new Error(auth.error);
+			return { apiKey: auth.apiKey, headers: auth.headers, env: auth.env };
+		},
+	});
 }

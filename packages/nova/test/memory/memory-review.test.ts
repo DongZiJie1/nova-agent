@@ -93,6 +93,45 @@ function suggestionReply(suggestions: unknown[]): string {
 	return JSON.stringify({ suggestions });
 }
 
+it.each(["accept", "reject", "stale"] as const)("handles a fact archive suggestion when %s", (scenario) => {
+	const ws = workspace();
+	const fact = addFact(ws, "Use the old publishing workflow.");
+	const proposed = {
+		action: "archive_fact",
+		factIds: [fact.id],
+		title: "Archive obsolete workflow",
+		previousContent: fact.text,
+		proposedContent: "Archive the old workflow",
+		correction: {
+			sessionId: "session_a",
+			userEntryId: "entry_a",
+			quote: "The old publishing workflow has been retired.",
+			expectedUpdatedAt: fact.updatedAt,
+			importance: 5,
+		},
+	} as const;
+	const { suggestion } = ws.suggestions.add({ ...proposed, factIds: [fact.id] });
+	expect(ws.suggestions.add({ ...proposed, factIds: [fact.id] })).toMatchObject({
+		action: "duplicate",
+		suggestion: { id: suggestion.id },
+	});
+	const resolve = () =>
+		resolveSuggestion({
+			agentDir: ws.agentDir,
+			suggestionId: suggestion.id,
+			action: scenario === "reject" ? "reject" : "accept",
+		});
+	if (scenario === "stale") {
+		ws.store.update(fact.id, { text: "Use the new publishing workflow." });
+		expect(resolve).toThrow("The fact changed");
+		expect(ws.suggestions.get(suggestion.id)?.status).toBe("pending");
+	} else {
+		resolve();
+		expect(ws.suggestions.get(suggestion.id)?.status).toBe(scenario === "accept" ? "accepted" : "rejected");
+	}
+	expect(ws.store.active().some(({ id }) => id === fact.id)).toBe(scenario !== "accept");
+});
+
 function createSuggestion(factIds: string[], overrides: Record<string, unknown> = {}): Record<string, unknown> {
 	return {
 		action: "create",
@@ -297,8 +336,7 @@ describe("reviewFacts candidate selection", () => {
 		const used = addFact(ws, "Team prefers tabs for indentation", { importance: 3 });
 		const unused = addFact(ws, "Release notes must list breaking changes", { importance: 3 });
 		// recordUsage 每次只把同一 id 记一次，命中门槛需要两次调用。
-		ws.store.recordUsage([used.id]);
-		ws.store.recordUsage([used.id]);
+		ws.store.recordHelpfulRecalls(new Map([[used.id, new Set(["session:1", "session:2"])]]));
 		const settings: MemorySettings = { facts: { promotion: { minHits: 2 } } };
 		const recorder = completionReturning(suggestionReply([]));
 
