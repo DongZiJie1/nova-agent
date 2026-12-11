@@ -91,10 +91,6 @@ function getPromptResponses(outputLines: string[], id: string): ParsedOutputLine
 	);
 }
 
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function createRuntimeHost(options: { withAuth: boolean; responseDelayMs: number; model?: Model<any> }): Promise<{
 	runtimeHost: AgentSessionRuntime;
 	cleanup: () => Promise<void>;
@@ -251,8 +247,8 @@ describe("RPC prompt response semantics", () => {
 		}
 	});
 
-	it("emits one success response when prompt is queued during streaming", async () => {
-		const { lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 100 });
+	it.each([undefined, "followUp"] as const)("accepts a prompt during streaming with behavior %s", async (behavior) => {
+		const { lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 250 });
 
 		try {
 			lineHandler(JSON.stringify({ id: "b3-start", type: "prompt", message: "Start" }));
@@ -266,7 +262,7 @@ describe("RPC prompt response semantics", () => {
 					id: "b3",
 					type: "prompt",
 					message: "Queue this",
-					streamingBehavior: "followUp",
+					streamingBehavior: behavior,
 				}),
 			);
 
@@ -281,7 +277,16 @@ describe("RPC prompt response semantics", () => {
 				});
 			});
 
-			await sleep(150);
+			await vi.waitFor(() => {
+				const events = parseOutputLines(rpcIo.outputLines);
+				expect(events).toContainEqual(
+					expect.objectContaining({
+						type: "queue_update",
+						[behavior === "followUp" ? "followUp" : "steering"]: ["Queue this"],
+					}),
+				);
+				expect(events).toContainEqual(expect.objectContaining({ type: "agent_settled" }));
+			});
 		} finally {
 			await cleanup();
 		}

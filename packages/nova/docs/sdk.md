@@ -187,7 +187,7 @@ interface PromptOptions {
   images?: ImageContent[];
   streamingBehavior?: "steer" | "followUp";
   source?: InputSource;
-  preflightResult?: (success: boolean) => void;
+  preflightResult?: (success: boolean, startsRun?: boolean) => void;
 }
 ```
 
@@ -196,7 +196,7 @@ interface PromptOptions {
 - `true` when the prompt was accepted, queued, or handled immediately
 - `false` when prompt preflight rejected before acceptance
 
-It fires before `prompt()` resolves. `prompt()` still resolves only after the full accepted run finishes, including retries. Failures after acceptance are reported through the normal event and message stream, not through `preflightResult(false)`.
+The second argument is `true` when the prompt starts a new run. A queued prompt resolves after acceptance. A prompt that starts a run resolves when that run finishes, including retries. Failures after acceptance are reported through the normal event and message stream, not through `preflightResult(false)`.
 
 The `prompt()` method handles prompt templates, extension commands, and message sending:
 
@@ -209,15 +209,15 @@ await session.prompt("What's in this image?", {
   images: [{ type: "image", source: { type: "base64", mediaType: "image/png", data: "..." } }]
 });
 
-// During streaming: must specify how to queue the message
-await session.prompt("Stop and do this instead", { streamingBehavior: "steer" });
+// During streaming: queue an interjection by default
+await session.prompt("Also check the logs");
 await session.prompt("After you're done, also check X", { streamingBehavior: "followUp" });
 ```
 
 **Behavior:**
 - **Extension commands** (e.g., `/mycommand`): Execute immediately, even during streaming. They manage their own LLM interaction via `nova.sendMessage()`.
 - **File-based prompt templates** (from `.md` files): Expanded to their content before sending or queueing.
-- **During streaming without `streamingBehavior`**: Throws an error. Use `steer()` or `followUp()` directly, or specify the option.
+- **During streaming without `streamingBehavior`**: Queues an interjection (`"steer"`). The model receives it after the current response and tool calls finish, with instructions to continue unfinished work.
 - **`preflightResult(true)`**: Means the prompt was accepted, queued, or handled immediately.
 - **`preflightResult(false)`**: Means preflight rejected before acceptance.
 

@@ -52,6 +52,7 @@ type RpcSessionCommand =
 			fileReferences?: RpcFileReference[];
 			collaborationContext?: RpcCollaborationContext;
 			backgroundAgentIds?: string[];
+			/** Defaults to "steer" while a run is in progress. */
 			streamingBehavior?: "steer" | "followUp";
 	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }

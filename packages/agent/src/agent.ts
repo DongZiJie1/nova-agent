@@ -122,38 +122,33 @@ export interface AgentOptions {
 }
 
 class PendingMessageQueue {
-	private messages: AgentMessage[] = [];
+	private batches: AgentMessage[][] = [];
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage): void {
-		this.messages.push(message);
+	enqueue(message: AgentMessage | AgentMessage[]): void {
+		const batch = Array.isArray(message) ? message : [message];
+		if (batch.length > 0) this.batches.push(batch);
 	}
 
 	hasItems(): boolean {
-		return this.messages.length > 0;
+		return this.batches.length > 0;
 	}
 
 	drain(): AgentMessage[] {
 		if (this.mode === "all") {
-			const drained = this.messages.slice();
-			this.messages = [];
+			const drained = this.batches.flat();
+			this.clear();
 			return drained;
 		}
-
-		const first = this.messages[0];
-		if (!first) {
-			return [];
-		}
-		this.messages = this.messages.slice(1);
-		return [first];
+		return this.batches.shift() ?? [];
 	}
 
 	clear(): void {
-		this.messages = [];
+		this.batches = [];
 	}
 }
 
@@ -287,13 +282,13 @@ export class Agent {
 		return this.followUpQueue.mode;
 	}
 
-	/** Queue a message to be injected after the current assistant turn finishes. */
-	steer(message: AgentMessage): void {
+	/** Queue a message or batch to be injected after the current assistant turn finishes. */
+	steer(message: AgentMessage | AgentMessage[]): void {
 		this.steeringQueue.enqueue(message);
 	}
 
-	/** Queue a message to run only after the agent would otherwise stop. */
-	followUp(message: AgentMessage): void {
+	/** Queue a message or batch to run only after the agent would otherwise stop. */
+	followUp(message: AgentMessage | AgentMessage[]): void {
 		this.followUpQueue.enqueue(message);
 	}
 

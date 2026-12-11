@@ -728,11 +728,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "prompt": {
 				const lifecycle = lifecycles.get(targetAgentId)!;
-				lifecycle.queue();
-				taskTokenBaselines.set(targetAgentId, session.getSessionStats().tokens);
-				lastPrompts.set(targetAgentId, { message: command.message, images: command.images });
 				const batchId = crypto.randomUUID();
-				activeBatchIds.set(targetAgentId, batchId);
 				const referencedPaths = await resolveFileReferences(targetRuntime.cwd, command.fileReferences ?? []);
 
 				// Short-circuit: if the user attaches or references an image but the
@@ -771,7 +767,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if ((command.backgroundAgentIds?.length ?? 0) > 0) {
 					contextMessages.push({
 						customType: "background_agent_work",
-						content: `Background Agent marker for this user turn:\n- running_agent_ids: ${command.backgroundAgentIds?.join(", ")}\n- Focus only on the user's latest message for this turn.\n- Do not wait for, poll, query, or speculate about these Agents.\n- Their completed results will be delivered automatically; handle them only after they arrive.`,
+						content: `Background Agent marker for this user turn:\n- running_agent_ids: ${command.backgroundAgentIds?.join(", ")}\n- Continue your own work while these Agents are running.\n- Do not wait for, poll, query, or speculate about these Agents.\n- Their completed results will be delivered automatically; handle them only after they arrive.`,
 						display: false,
 						details: { agentIds: command.backgroundAgentIds },
 					});
@@ -779,6 +775,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// Start prompt handling immediately, but emit the authoritative response only after
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
 				let preflightSucceeded = false;
+				let startedRun = false;
 				void runWithHubAgentContext(
 					{
 						agentId: targetAgentId,
@@ -795,16 +792,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							contextMessages: contextMessages.length > 0 ? contextMessages : undefined,
 							streamingBehavior: command.streamingBehavior,
 							source: "rpc",
-							preflightResult: (didSucceed) => {
+							preflightResult: (didSucceed, startsRun) => {
 								if (didSucceed) {
-									lifecycle.start();
+									if (startsRun) {
+										startedRun = true;
+										lifecycle.queue();
+										taskTokenBaselines.set(targetAgentId, session.getSessionStats().tokens);
+										lastPrompts.set(targetAgentId, { message: command.message, images: command.images });
+										activeBatchIds.set(targetAgentId, batchId);
+										lifecycle.start();
+									}
 									preflightSucceeded = true;
 									output(success(id, "prompt"), command.agentId);
 								}
 							},
 						}),
 				).catch((e) => {
-					lifecycle.fail(e instanceof Error ? e.message : String(e));
+					if (startedRun || !session.isStreaming) lifecycle.fail(e instanceof Error ? e.message : String(e));
 					if (!preflightSucceeded) {
 						output(error(id, "prompt", e.message), command.agentId);
 					}

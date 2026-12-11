@@ -107,7 +107,7 @@ import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { type RevertFileChangeOptions, revertFileChange } from "./file-change-reverter.ts";
 import { lifecycleHooks } from "./lifecycle-hooks.ts";
 import type { FactPreload } from "./memory/fact-preload.ts";
-import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
+import type { BashExecutionMessage, CustomMessage, SteeringUserMessage } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
@@ -277,12 +277,12 @@ export interface PromptOptions {
 	images?: ImageContent[];
 	/** Hidden context messages delivered alongside the visible user prompt. */
 	contextMessages?: Array<Pick<CustomMessage, "customType" | "content" | "display" | "details">>;
-	/** When streaming, how to queue the message: "steer" (interrupt) or "followUp" (wait). Required if streaming. */
+	/** Queue an interjection after the current turn (default: "steer"), or wait for the run to finish ("followUp"). */
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
 	source?: InputSource;
 	/** Internal hook used by RPC mode to observe prompt preflight acceptance or rejection. */
-	preflightResult?: (success: boolean) => void;
+	preflightResult?: (success: boolean, startsRun?: boolean) => void;
 }
 
 /** Result from cycleModel() */
@@ -825,18 +825,14 @@ export class AgentSession {
 			this._overflowRecoveryAttempted = false;
 			const messageText = contentText(event.message.content, "");
 			if (messageText) {
-				// Check steering queue first
-				const steeringIndex = this._steeringMessages.indexOf(messageText);
-				if (steeringIndex !== -1) {
-					this._steeringMessages.splice(steeringIndex, 1);
+				const queue =
+					"steering" in event.message && event.message.steering === true
+						? this._steeringMessages
+						: this._followUpMessages;
+				const index = queue.indexOf(messageText);
+				if (index !== -1) {
+					queue.splice(index, 1);
 					this._emitQueueUpdate();
-				} else {
-					// Check follow-up queue
-					const followUpIndex = this._followUpMessages.indexOf(messageText);
-					if (followUpIndex !== -1) {
-						this._followUpMessages.splice(followUpIndex, 1);
-						this._emitQueueUpdate();
-					}
 				}
 			}
 		}
@@ -1447,9 +1443,8 @@ export class AgentSession {
 	 * Send a prompt to the agent.
 	 * - Handles extension commands (registered via pi.registerCommand) immediately, even during streaming
 	 * - Expands file-based prompt templates by default
-	 * - During streaming, queues via steer() or followUp() based on streamingBehavior option
+	 * - During streaming, queues as an interjection by default, or as a follow-up if requested
 	 * - Validates model and API key before sending (when not streaming)
-	 * @throws Error if streaming and no streamingBehavior specified
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
@@ -1457,6 +1452,7 @@ export class AgentSession {
 		await lifecycleHooks.emit("user_input", this);
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
+		const streamingBehavior = options?.streamingBehavior ?? "steer";
 		let messages: AgentMessage[] | undefined;
 
 		try {
@@ -1479,7 +1475,7 @@ export class AgentSession {
 					currentText,
 					currentImages,
 					options?.source ?? "interactive",
-					this.isStreaming ? options?.streamingBehavior : undefined,
+					this.isStreaming ? streamingBehavior : undefined,
 				);
 				if (inputResult.action === "handled") {
 					preflightResult?.(true);
@@ -1498,24 +1494,8 @@ export class AgentSession {
 				expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 			}
 
-			// If streaming, queue via steer() or followUp() based on option
 			if (this.isStreaming) {
-				if (!options?.streamingBehavior) {
-					throw new Error(
-						"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-					);
-				}
-				if (options.streamingBehavior === "followUp") {
-					for (const contextMessage of options.contextMessages ?? []) {
-						await this.sendCustomMessage(contextMessage, { deliverAs: "followUp" });
-					}
-					await this._queueFollowUp(expandedText, currentImages);
-				} else {
-					for (const contextMessage of options.contextMessages ?? []) {
-						await this.sendCustomMessage(contextMessage, { deliverAs: "steer" });
-					}
-					await this._queueSteer(expandedText, currentImages);
-				}
+				this._queueUserMessage(streamingBehavior, expandedText, currentImages, options?.contextMessages);
 				preflightResult?.(true);
 				return;
 			}
@@ -1640,7 +1620,7 @@ export class AgentSession {
 			return;
 		}
 
-		preflightResult?.(true);
+		preflightResult?.(true, true);
 		await this._runAgentPrompt(messages);
 	}
 
@@ -1760,7 +1740,7 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		await this._queueSteer(expandedText, images);
+		this._queueUserMessage("steer", expandedText, images);
 	}
 
 	/**
@@ -1780,41 +1760,33 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
-		await this._queueFollowUp(expandedText, images);
+		this._queueUserMessage("followUp", expandedText, images);
 	}
 
-	/**
-	 * Internal: Queue a steering message (already expanded, no extension command check).
-	 */
-	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
-		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-		if (images) {
-			content.push(...images);
+	private _queueUserMessage(
+		mode: "steer" | "followUp",
+		text: string,
+		images?: ImageContent[],
+		contextMessages?: PromptOptions["contextMessages"],
+	): void {
+		const timestamp = Date.now();
+		const batch: AgentMessage[] = (contextMessages ?? []).map((message) => ({
+			...message,
+			role: "custom",
+			content: message.content ?? [],
+			timestamp,
+		}));
+		const content: (TextContent | ImageContent)[] = [{ type: "text", text }, ...(images ?? [])];
+		const userMessage = { role: "user", content, timestamp } as const;
+		if (mode === "steer") {
+			const interjection: SteeringUserMessage = { ...userMessage, steering: true };
+			this._steeringMessages.push(text);
+			this.agent.steer([...batch, interjection]);
+		} else {
+			this._followUpMessages.push(text);
+			this.agent.followUp([...batch, userMessage]);
 		}
-		this.agent.steer({
-			role: "user",
-			content,
-			timestamp: Date.now(),
-		});
-	}
-
-	/**
-	 * Internal: Queue a follow-up message (already expanded, no extension command check).
-	 */
-	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
-		this._followUpMessages.push(text);
 		this._emitQueueUpdate();
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
-		if (images) {
-			content.push(...images);
-		}
-		this.agent.followUp({
-			role: "user",
-			content,
-			timestamp: Date.now(),
-		});
 	}
 
 	/**
@@ -1916,7 +1888,7 @@ export class AgentSession {
 
 	/**
 	 * Send a user message to the agent. Always triggers a turn.
-	 * When the agent is streaming, use deliverAs to specify how to queue the message.
+	 * When the agent is streaming, queues as an interjection unless deliverAs is "followUp".
 	 *
 	 * @param content User message content (string or content array)
 	 * @param options.deliverAs Delivery mode when streaming: "steer" or "followUp"
