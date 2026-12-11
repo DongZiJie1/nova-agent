@@ -45,6 +45,7 @@ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts"
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { todoPrompt } from "./core/todo-prompt.ts";
+import { createHubManageBotsToolDefinition } from "./core/tools/hub.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { UserMemoryStore } from "./core/user-memory.ts";
 import { builtInExtensions } from "./extensions/index.ts";
@@ -665,6 +666,7 @@ export async function main(args: string[], options?: MainOptions) {
 		sessionManager,
 		sessionStartEvent,
 		projectTrustContext,
+		personalAssistant,
 	}) => {
 		const identity = sessionManager
 			.getEntries()
@@ -820,7 +822,10 @@ export async function main(args: string[], options?: MainOptions) {
 			tools: persistent?.tools ?? sessionOptions.tools,
 			excludeTools: sessionOptions.excludeTools,
 			noTools: sessionOptions.noTools,
-			customTools: sessionOptions.customTools,
+			customTools:
+				personalAssistant && process.env.NOVA_HUB_URL && !sessionOptions.noTools
+					? [...(sessionOptions.customTools ?? []), createHubManageBotsToolDefinition()]
+					: sessionOptions.customTools,
 			toolPermissionMode: sessionOptions.toolPermissionMode,
 		});
 		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;

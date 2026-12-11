@@ -39,6 +39,7 @@ export type CreateAgentSessionRuntimeFactory = (options: {
 	sessionManager: SessionManager;
 	sessionStartEvent?: SessionStartEvent;
 	projectTrustContext?: ProjectTrustContext;
+	personalAssistant?: boolean;
 }) => Promise<CreateAgentSessionRuntimeResult>;
 
 /**
@@ -145,6 +146,7 @@ export class AgentSessionRuntime {
 		parentSession?: string;
 		inMemory?: boolean;
 		persistentAgentId?: string;
+		personalAssistant?: boolean;
 	}): Promise<AgentSessionRuntime> {
 		const sessionManager = options.inMemory
 			? SessionManager.inMemory(options.cwd, { id: options.sessionId, parentSession: options.parentSession })
@@ -163,6 +165,7 @@ export class AgentSessionRuntime {
 					)
 				: this.services.agentDir,
 			sessionManager,
+			personalAssistant: options.personalAssistant,
 		});
 	}
 
@@ -453,6 +456,7 @@ export async function createAgentSessionRuntime(
 		agentDir: string;
 		sessionManager: SessionManager;
 		sessionStartEvent?: SessionStartEvent;
+		personalAssistant?: boolean;
 	},
 ): Promise<AgentSessionRuntime> {
 	assertSessionCwdExists(options.sessionManager, options.cwd);

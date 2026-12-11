@@ -120,6 +120,56 @@ function truncateReply(text: string): { text: string; truncated: boolean } {
 	};
 }
 
+const hubManageBotsSchema = Type.Object({
+	action: Type.Union([Type.Literal("list_capabilities"), Type.Literal("create")]),
+	bot: Type.Optional(
+		Type.Object(
+			{
+				name: Type.String({ minLength: 1, maxLength: 80, description: "Display name of the Bot" }),
+				description: Type.String({ description: "Short description of the Bot's responsibility" }),
+				instructions: Type.String({
+					minLength: 1,
+					description:
+						"Persistent identity instructions in Markdown: role, methods, constraints, and expected outputs",
+				}),
+				tools: Type.Array(Type.String(), { description: "Exact names from the tool catalog; [] selects no tools" }),
+				skills: Type.Array(Type.String(), { description: "Exact names of installed skills; [] selects no skills" }),
+			},
+			{ description: "Required for create. Use list_capabilities before selecting tools and skills." },
+		),
+	),
+});
+
+export function createHubManageBotsToolDefinition(): ToolDefinition<typeof hubManageBotsSchema, unknown> {
+	return {
+		name: "hub_manage_bots",
+		label: "Bot",
+		description:
+			"Discover selectable tools and installed skills, or create a persistent Bot in Nova Studio's Bot page. A Bot is a reusable identity with its own instructions and memory. Discover capabilities first and respect the user’s selections and exclusions. Mention any unavailable capability. Creating a Bot saves its configuration without running it.",
+		promptSnippet: "Create a persistent Bot from the user's natural-language requirements.",
+		promptGuidelines: [
+			"When the user asks to create a permanent Bot or reusable Agent, use hub_manage_bots. Use hub_delegate_task for a task the user wants executed now.",
+			"Use list_capabilities to discover exact tool and installed skill names. For create, turn the user's description into identity instructions and select capabilities that fit the role. Honor explicit selections and exclusions. If a requested capability is missing, tell the user instead of substituting silently.",
+			"Report the saved Bot name and selected capabilities. The created Bot appears in the Bot sidebar page.",
+		],
+		parameters: hubManageBotsSchema,
+		async execute(_toolCallId, { action, bot }) {
+			const hub = readHubEnv();
+			if (!hub) throw new Error("Bot creation requires Nova Studio");
+			if (action === "create" && !bot) throw new Error("Supply the Bot configuration to create it");
+			const result =
+				action === "list_capabilities"
+					? await hubRequest("GET", "/bots/capabilities")
+					: await hubRequest("POST", "/bots", { source_agent_id: hub.agentId, input: bot });
+			if (!result.ok) {
+				const data = result.data as { error?: string } | null;
+				throw new Error(data?.error || `Bot request failed (HTTP ${result.status})`);
+			}
+			return { content: [{ type: "text", text: JSON.stringify(result.data) }], details: result.data };
+		},
+	};
+}
+
 // ─── hub_list_agents ───
 
 const hubListAgentsSchema = Type.Object({

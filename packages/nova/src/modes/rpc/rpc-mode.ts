@@ -499,6 +499,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	await rebindSession();
 	registerSignalHandlers();
 
+	const personalAgentId = "agent-nova-personal";
 	const bindSiblingRuntime = async (agentId: string, sibling: AgentSessionRuntime): Promise<void> => {
 		let siblingSession = sibling.session;
 		let unsubscribeEvents: (() => void) | undefined;
@@ -613,6 +614,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					sessionPath: command.sessionPath,
 					parentSession: command.parentSession,
 					inMemory: Boolean(contextSource),
+					personalAssistant: command.agentId === personalAgentId,
 				});
 				if (contextSource) {
 					// A side question must see exactly the live model context. Do not flatten
