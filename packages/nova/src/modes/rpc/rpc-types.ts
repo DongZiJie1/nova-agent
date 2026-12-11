@@ -55,7 +55,7 @@ type RpcSessionCommand =
 			/** Defaults to "steer" while a run is in progress. */
 			streamingBehavior?: "steer" | "followUp";
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; requireRunning?: boolean }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "summarize_task_result"; task: string; finalText: string }
 	| {

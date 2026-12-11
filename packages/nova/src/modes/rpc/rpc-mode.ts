@@ -767,7 +767,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if ((command.backgroundAgentIds?.length ?? 0) > 0) {
 					contextMessages.push({
 						customType: "background_agent_work",
-						content: `Background Agent marker for this user turn:\n- running_agent_ids: ${command.backgroundAgentIds?.join(", ")}\n- Continue your own work while these Agents are running.\n- Do not wait for, poll, query, or speculate about these Agents.\n- Their completed results will be delivered automatically; handle them only after they arrive.`,
+						content: `Background Agent marker for this user turn:\n- running_agent_ids: ${command.backgroundAgentIds?.join(", ")}\n- Continue the conversation while these Agents are running.\n- Do not wait for or poll their results. Look up a task when needed to answer the user or route an explicit follow-up.\n- Completed results will be delivered automatically.`,
 						display: false,
 						details: { agentIds: command.backgroundAgentIds },
 					});
@@ -845,6 +845,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							if (!details || typeof details !== "object") return false;
 							const existing =
 								(details as { taskId?: unknown; batchId?: unknown }).taskId ??
+				if (command.requireRunning && !session.isStreaming) {
+					return error(id, "steer", "Worker is no longer running");
+				}
 								(details as { batchId?: unknown }).batchId;
 							return existing === messageKey;
 						}),

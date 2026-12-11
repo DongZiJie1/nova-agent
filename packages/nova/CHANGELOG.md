@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added delegated task history search and follow-ups that resume the original Worker session or interject into its active execution.
 - Added persistent Agent identities for multiplexed RPC sessions, with per-Agent instructions, tool and Skill allowlists, isolated memory tools, identity-aware startup compensation, and identity restoration from saved sessions.
 
 - Added internal ordered lifecycle hooks with per-handler timeouts and error isolation, session timing/tool/memory statistics, and local end records with startup recovery for interrupted sessions.
