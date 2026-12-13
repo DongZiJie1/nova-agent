@@ -383,6 +383,14 @@ export class TodoStore {
 		return todo;
 	}
 
+	delete(id: string): void {
+		const state = this.read();
+		const index = state.items.findIndex((item) => item.id === id);
+		if (index === -1) throw new Error(`Todo not found: ${id}`);
+		state.items.splice(index, 1);
+		this.write(state);
+	}
+
 	/** Append one checkpoint to the completion timeline. Never rewrites earlier entries. */
 	appendProgress(id: string, input: AppendProgressInput): ProgressEntry {
 		const state = this.read();

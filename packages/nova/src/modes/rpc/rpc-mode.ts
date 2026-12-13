@@ -500,6 +500,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	registerSignalHandlers();
 
 	const personalAgentId = "agent-nova-personal";
+
 	const bindSiblingRuntime = async (agentId: string, sibling: AgentSessionRuntime): Promise<void> => {
 		let siblingSession = sibling.session;
 		let unsubscribeEvents: (() => void) | undefined;
@@ -512,19 +513,24 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				mode: "rpc",
 				commandContextActions: {
 					waitForIdle: () => siblingSession.waitForIdle(),
-					newSession: async (options) => sibling.newSession(options),
+					newSession: async (options) =>
+						agentId === personalAgentId ? { cancelled: true } : sibling.newSession(options),
 					fork: async (entryId, options) => {
+						if (agentId === personalAgentId) return { cancelled: true };
 						const result = await sibling.fork(entryId, options);
 						return { cancelled: result.cancelled };
 					},
 					navigateTree: async (targetId, options) =>
-						siblingSession.navigateTree(targetId, {
-							summarize: options?.summarize,
-							customInstructions: options?.customInstructions,
-							replaceInstructions: options?.replaceInstructions,
-							label: options?.label,
-						}),
-					switchSession: async (sessionPath, options) => sibling.switchSession(sessionPath, options),
+						agentId === personalAgentId
+							? { cancelled: true }
+							: siblingSession.navigateTree(targetId, {
+									summarize: options?.summarize,
+									customInstructions: options?.customInstructions,
+									replaceInstructions: options?.replaceInstructions,
+									label: options?.label,
+								}),
+					switchSession: async (sessionPath, options) =>
+						agentId === personalAgentId ? { cancelled: true } : sibling.switchSession(sessionPath, options),
 					reload: async () => siblingSession.reload(),
 				},
 				shutdownHandler: () => {},
@@ -614,8 +620,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					sessionPath: command.sessionPath,
 					parentSession: command.parentSession,
 					inMemory: Boolean(contextSource),
+					excludeTools: command.agentId === personalAgentId ? ["write", "edit", "bash"] : undefined,
 					personalAssistant: command.agentId === personalAgentId,
 				});
+				if (command.agentId === personalAgentId) {
+					if (sibling.session.sessionId !== command.sessionId) {
+						throw new Error("The personal journal has an unexpected identity");
+					}
+					sibling.session.sessionManager.ensureJournalExists();
+					if (sibling.session.sessionManager.getSessionName() !== "Nova") sibling.session.setSessionName("Nova");
+				}
+
 				if (contextSource) {
 					// A side question must see exactly the live model context. Do not flatten
 					// it into text or persist a disposable clone to the session catalog.
@@ -644,6 +659,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			lifecycle.ready();
 			return success(id, "agent_create", {
 				agentId: command.agentId,
+				personalTimeline: command.agentId === personalAgentId ? true : undefined,
 				persistentAgentId: loadPersistentAgent(sibling.services.agentDir)?.id,
 				sessionId: sibling.session.sessionId,
 				sessionFile: sibling.session.sessionFile,
@@ -723,12 +739,23 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		if (!targetRuntime) return error(id, command.type, `Agent not found: ${targetAgentId}`);
 		const session = targetRuntime.session;
 
+		if (
+			targetAgentId === personalAgentId &&
+			(command.type === "new_session" ||
+				command.type === "switch_session" ||
+				command.type === "fork" ||
+				command.type === "clone")
+		) {
+			return error(id, command.type, "The personal timeline cannot be replaced or branched");
+		}
+
 		switch (command.type) {
 			// =================================================================
 			// Prompting
 			// =================================================================
 
 			case "prompt": {
+				if (targetAgentId === personalAgentId && !session.isStreaming) session.refreshSystemPrompt();
 				const lifecycle = lifecycles.get(targetAgentId)!;
 				const batchId = crypto.randomUUID();
 				const referencedPaths = await resolveFileReferences(targetRuntime.cwd, command.fileReferences ?? []);
@@ -819,6 +846,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "steer": {
+				if (command.requireRunning && !session.isStreaming) {
+					return error(id, "steer", "Worker is no longer running");
+				}
 				await session.steer(command.message, command.images);
 				return success(id, "steer");
 			}
@@ -834,6 +864,28 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "append_custom_message": {
+				if (command.customType === "nova_studio.attention") {
+					if (targetAgentId !== personalAgentId || typeof command.content !== "string") {
+						return error(id, "append_custom_message", "Invalid personal timeline note");
+					}
+					const details = command.details as { taskId?: unknown } | undefined;
+					const key = details?.taskId;
+					if (typeof key !== "string" || !key || !command.content.trim()) {
+						return error(id, "append_custom_message", "Timeline notes require a key and content");
+					}
+					const manager = session.sessionManager;
+					const exists = manager
+						.getBranch()
+						.some(
+							(entry) =>
+								entry.type === "custom" &&
+								entry.customType === command.customType &&
+								(entry.data as { key?: unknown } | undefined)?.key === key,
+						);
+					if (!exists) manager.appendCustomEntry(command.customType, { key, content: command.content });
+					return success(id, "append_custom_message", { appended: !exists });
+				}
+
 				const messageKey =
 					command.details && typeof command.details === "object"
 						? ((command.details as { taskId?: unknown; batchId?: unknown }).taskId ??
@@ -847,9 +899,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 							if (!details || typeof details !== "object") return false;
 							const existing =
 								(details as { taskId?: unknown; batchId?: unknown }).taskId ??
-				if (command.requireRunning && !session.isStreaming) {
-					return error(id, "steer", "Worker is no longer running");
-				}
 								(details as { batchId?: unknown }).batchId;
 							return existing === messageKey;
 						}),
@@ -1206,11 +1255,31 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_messages": {
 				const branch = session.sessionManager.getBranch();
-				// Fact retrieval is stored as a custom message; replay it so the desktop
-				// transcript can show which memories shaped the reply after a reload.
+				// Replay memory and delegated task events so the desktop can reconstruct
+				// the execution trajectory after a reload.
 				const messages = branch.flatMap((entry) => {
 					if (entry.type === "message") return [{ ...entry.message, entryId: entry.id }];
-					if (entry.type === "custom_message" && entry.customType === MEMORY_RETRIEVAL_CUSTOM_TYPE) {
+					if (entry.type === "custom" && entry.customType === "nova_studio.attention") {
+						const data = entry.data as { content?: unknown } | undefined;
+						if (typeof data?.content !== "string") return [];
+						return [
+							{
+								role: "custom" as const,
+								customType: entry.customType,
+								content: data.content,
+								display: true,
+								timestamp: Date.parse(entry.timestamp),
+								entryId: entry.id,
+							},
+						];
+					}
+
+					if (
+						entry.type === "custom_message" &&
+						(entry.customType === MEMORY_RETRIEVAL_CUSTOM_TYPE ||
+							entry.customType === "agent_task_result" ||
+							entry.customType === "agent_task_batch_completed")
+					) {
 						return [
 							{
 								role: "custom" as const,

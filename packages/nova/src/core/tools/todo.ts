@@ -29,13 +29,14 @@ const todoSchema = Type.Object({
 			Type.Literal("list"),
 			Type.Literal("update"),
 			Type.Literal("get"),
+			Type.Literal("delete"),
 			Type.Literal("append_progress"),
 			Type.Literal("edit_progress"),
 			Type.Literal("delete_progress"),
 		],
 		{
 			description:
-				"Todo operation: create adds one, list returns summaries with change history (paged), update edits status/fields, get returns one todo's full record including description and the full progress timeline. append_progress / edit_progress / delete_progress manage the git-commit-like completion timeline (append is the normal path)",
+				"Todo operation: create adds one, list returns summaries with change history (paged), update edits status/fields, get returns a full record, and delete removes a todo after user confirmation. append_progress / edit_progress / delete_progress manage the completion timeline.",
 		},
 	),
 	title: Type.Optional(
@@ -72,7 +73,7 @@ const todoSchema = Type.Object({
 	todo_id: Type.Optional(
 		Type.String({
 			description:
-				"Required for update, get, append_progress, edit_progress, delete_progress: exact id returned by an earlier create or list call",
+				"Required for update, get, delete, append_progress, edit_progress, delete_progress: exact id returned by an earlier create or list call",
 		}),
 	),
 	status: Type.Optional(
@@ -113,7 +114,8 @@ export type TodoToolInput = Static<typeof todoSchema>;
 
 export interface TodoToolDetails {
 	action: TodoToolInput["action"];
-	status: "ok" | "error";
+	status: "ok" | "cancelled" | "error";
+	deletedTodoId?: string;
 	todo?: TodoItem;
 	todos?: TodoItem[];
 	total?: number;
@@ -206,7 +208,7 @@ export function createTodoToolDefinition(): ToolDefinition<typeof todoSchema, To
 		label: "todo",
 		description:
 			"Nova's todo list — the items the user sees on the 待办 page of Nova Studio. Use it to record work that should outlive this conversation, keep an existing item's status current, log progress checkpoints, and read a stored item's full details. Create one todo per deliverable, list before creating to avoid duplicates, and update the same todo while working on it instead of creating another one. Tags are managed by the user; only add or change them when explicitly requested. list/create/update include change history but truncate descriptions and only show the latest progress snippet; call get with a todo_id for the full description and the whole progress timeline. Use append_progress to record a completed slice of work (like a git commit), with an optional percent 0–100.",
-		promptSnippet: "Record, update, and read items on the user's Nova todo list.",
+		promptSnippet: "Record, update, read, and delete items on the user's Nova todo list.",
 		promptGuidelines: [
 			"Every todo belongs to a topic that defaults to its first tag. List first to obtain IDs, and keep related work in the same topic so the page stays grouped.",
 			"When the user requests a plan, create its actionable steps. Use offset to read subsequent pages when truncated is true.",
@@ -219,11 +221,12 @@ export function createTodoToolDefinition(): ToolDefinition<typeof todoSchema, To
 			"When you finish a meaningful slice of work on a todo, call append_progress with a short checkpoint (what got done, what is left) and the new percent — like a git commit. Do not append noise for every small step; one checkpoint per meaningful slice is enough.",
 			"Prefer append_progress over rewriting text: earlier checkpoints are history the user wants to keep. Only use edit_progress for typos and delete_progress when the user asks to remove one.",
 			"Mark a todo in_progress when work on it actually starts and completed only when the work is done and verified — never to look finished. Use abandoned only when the user explicitly decides to stop pursuing it.",
-			"The todo list belongs to the user: do not delete or reprioritize their entries unless they asked for it.",
+			"Use delete only when the user asks to remove a whole todo. The tool confirms deletion with the user before removing the item and its progress history.",
+			"Only reprioritize entries when the user asks.",
 		],
 		parameters: todoSchema,
 		executionMode: "sequential",
-		async execute(_toolCallId, input, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, input, signal, _onUpdate, ctx) {
 			try {
 				// Nova Studio tags every agent process with its agent id; todos created
 				// here stay linked to that conversation so the UI can reopen it.
@@ -304,6 +307,31 @@ export function createTodoToolDefinition(): ToolDefinition<typeof todoSchema, To
 					return {
 						content: [{ type: "text" as const, text: JSON.stringify({ todo }, null, 2) }],
 						details: { action: input.action, status: "ok" as const, todo },
+					};
+				}
+
+				if (input.action === "delete") {
+					if (!input.todo_id) throw new Error("delete requires todo_id");
+					const todo = store.get(input.todo_id);
+					if (!ctx.hasUI) throw new Error("Deleting a todo requires interactive user confirmation");
+					const confirmed = await ctx.ui.confirm(
+						"删除待办？",
+						`将删除「${todo.title}」及其全部进度记录，此操作无法撤销。`,
+						{
+							variant: "danger",
+							signal,
+						},
+					);
+					if (!confirmed || signal?.aborted) {
+						return {
+							content: [{ type: "text" as const, text: "Todo deletion cancelled." }],
+							details: { action: input.action, status: "cancelled" as const },
+						};
+					}
+					store.delete(todo.id);
+					return {
+						content: [{ type: "text" as const, text: JSON.stringify({ deletedTodoId: todo.id }) }],
+						details: { action: input.action, status: "ok" as const, deletedTodoId: todo.id },
 					};
 				}
 

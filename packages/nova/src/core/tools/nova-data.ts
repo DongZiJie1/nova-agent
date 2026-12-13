@@ -208,6 +208,9 @@ export function createNovaDataToolDefinition(): ToolDefinition<typeof novaDataSc
 				const sessionsToDelete = requestedIds.map((sessionId) =>
 					findSession(sessions, sessionId, input.project_path),
 				);
+				if (sessionsToDelete.some((session) => session.id === "nova-personal")) {
+					throw new Error("Cannot delete the personal timeline through nova_data");
+				}
 				const activeSessionPath = ctx.sessionManager.getSessionFile();
 				if (
 					activeSessionPath &&

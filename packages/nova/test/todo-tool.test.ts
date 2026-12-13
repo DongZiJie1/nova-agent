@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "../src/core/extensions/types.ts";
 import { createTodoToolDefinition, type TodoToolDetails } from "../src/core/tools/todo.ts";
 
@@ -90,6 +90,47 @@ afterEach(() => {
 describe("todo tool", () => {
 	it("uses an object-shaped top-level JSON schema", () => {
 		expect(tool.parameters.type).toBe("object");
+	});
+
+	it.each([true, false])("deletes a Studio todo only when confirmation is %s", async (confirmed) => {
+		seedStudioTodo();
+		await tool.execute("create", { action: "create", title: "Keep me" }, undefined, undefined, context());
+		const confirm = vi.fn(async () => confirmed);
+		const result = await tool.execute(
+			"delete",
+			{ action: "delete", todo_id: "todo_existing" },
+			undefined,
+			undefined,
+			{
+				...context(),
+				hasUI: true,
+				ui: { confirm } as unknown as ExtensionContext["ui"],
+			},
+		);
+
+		expect(confirm).toHaveBeenCalledWith("删除待办？", expect.stringContaining("Written by the 待办 page"), {
+			variant: "danger",
+			signal: undefined,
+		});
+		expect(result.details).toMatchObject(
+			confirmed ? { status: "ok", deletedTodoId: "todo_existing" } : { status: "cancelled" },
+		);
+		expect(storedState().items.map((item) => item.title)).toEqual(
+			confirmed ? ["Keep me"] : ["Written by the 待办 page", "Keep me"],
+		);
+	});
+
+	it("leaves the todo in place when interactive confirmation is unavailable", async () => {
+		seedStudioTodo();
+		const result = await tool.execute(
+			"delete",
+			{ action: "delete", todo_id: "todo_existing" },
+			undefined,
+			undefined,
+			context(),
+		);
+		expect(result.details).toMatchObject({ status: "error", error: expect.stringContaining("confirmation") });
+		expect(storedState().items).toHaveLength(1);
 	});
 
 	it("creates a todo in the store Nova Studio reads, linked to this agent", async () => {

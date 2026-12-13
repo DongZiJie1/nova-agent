@@ -170,6 +170,77 @@ export function createHubManageBotsToolDefinition(): ToolDefinition<typeof hubMa
 	};
 }
 
+const hubUpdateBotSchema = Type.Object({
+	action: Type.Union([Type.Literal("list"), Type.Literal("update"), Type.Literal("delete")]),
+	bot_id: Type.Optional(Type.String({ description: "Exact Bot id returned by list" })),
+	name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+	description: Type.Optional(Type.String({ description: "Replacement description; empty string clears it" })),
+	instructions: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description:
+				"Complete replacement identity instructions; preserve existing guidance unless the user requests its removal",
+		}),
+	),
+	tools: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Complete replacement tool selection; use capability catalog and preserve existing selections unless requested",
+		}),
+	),
+	skills: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Complete replacement skill selection; use capability catalog and preserve existing selections unless requested",
+		}),
+	),
+});
+
+export function createHubUpdateBotToolDefinition(): ToolDefinition<typeof hubUpdateBotSchema, unknown> {
+	return {
+		name: "hub_update_bot",
+		label: "修改 Bot",
+		description:
+			"List and inspect persistent Bots, update their configuration, or delete a Bot. Updates preserve omitted fields, memories, and run history. Deletion removes the Bot identity and its stored memory.",
+		promptSnippet: "Find and update an existing Bot's basic information.",
+		promptGuidelines: [
+			"When the user asks to change an existing Bot, use hub_update_bot. List Bots first to identify the exact id and read current information. Ask if the target is ambiguous.",
+			"Update only requested fields. For an instruction change, preserve existing instructions and incorporate the user's requested change; send the full revised instructions. For tool or skill changes, use hub_manage_bots list_capabilities, preserve unrelated selections and send the complete revised list. Report what was saved.",
+			"Delete only when the user explicitly requests deletion of the identified Bot. Deletion removes its identity and memory; tell the user the outcome. Never delete to fulfill an edit request.",
+		],
+		parameters: hubUpdateBotSchema,
+		async execute(_toolCallId, { action, bot_id, name, description, instructions, tools, skills }) {
+			const hub = readHubEnv();
+			if (!hub) throw new Error("Bot updates require Nova Studio");
+			if (
+				action === "update" &&
+				(!bot_id ||
+					(name === undefined &&
+						description === undefined &&
+						instructions === undefined &&
+						tools === undefined &&
+						skills === undefined))
+			)
+				throw new Error("Provide a Bot id and at least one field to update");
+			if (action === "delete" && !bot_id) throw new Error("Provide the exact Bot id to delete");
+			const result =
+				action === "list"
+					? await hubRequest("GET", "/bots")
+					: action === "delete"
+						? await hubRequest("DELETE", `/bots/${encodeURIComponent(bot_id!)}`, { source_agent_id: hub.agentId })
+						: await hubRequest("PATCH", `/bots/${encodeURIComponent(bot_id!)}`, {
+								source_agent_id: hub.agentId,
+								update: { name, description, instructions, tools, skills },
+							});
+			if (!result.ok) {
+				const data = result.data as { error?: string } | null;
+				throw new Error(data?.error || `Bot request failed (HTTP ${result.status})`);
+			}
+			return { content: [{ type: "text", text: JSON.stringify(result.data) }], details: result.data };
+		},
+	};
+}
+
 // ─── hub_list_agents ───
 
 const hubListAgentsSchema = Type.Object({
