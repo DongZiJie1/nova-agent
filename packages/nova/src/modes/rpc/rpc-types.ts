@@ -129,6 +129,7 @@ type RpcSessionCommand =
 
 	// Messages
 	| { id?: string; type: "get_messages" }
+	| { id?: string; type: "get_history_page"; before: string }
 
 	// Memory
 	| { id?: string; type: "get_memory_facts"; applicability?: FactApplicability }
@@ -217,6 +218,7 @@ export interface RpcSessionState {
 }
 
 export interface RpcContextSnapshot {
+	personalContext?: Array<{ kind: string; content: string }>;
 	systemPrompt: string;
 	tools: Array<{
 		name: string;

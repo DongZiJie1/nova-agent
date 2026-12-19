@@ -1,5 +1,6 @@
 import { listAgentTools } from "../../core/agent-tool-catalog.ts";
 import { listInstalledAgentSkills } from "../../core/persistent-agent-skills.ts";
+import { needsRotation, PersonalHistory } from "../../core/personal-history.ts";
 /**
  * RPC mode: Headless operation with JSON stdin/stdout protocol.
  *
@@ -500,6 +501,35 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	registerSignalHandlers();
 
 	const personalAgentId = "agent-nova-personal";
+	let timeline: PersonalHistory | undefined;
+	let rotation: Promise<void> | undefined;
+	async function rotate(previous: AgentSessionRuntime, history: PersonalHistory) {
+		const old = previous.session;
+		const next = history.prepare(old.sessionManager);
+		if (old.model && old.model.id !== "unknown") next.appendModelChange(old.model.provider, old.model.id);
+		next.appendThinkingLevelChange(old.thinkingLevel);
+		const replacement = await runtimeHost.createSibling({
+			cwd: previous.cwd,
+			sessionPath: next.getSessionFile(),
+			personalAssistant: true,
+			excludeTools: ["write", "edit", "bash"],
+		});
+		const detach = runtimeUnsubscribers.get(personalAgentId);
+		try {
+			replacement.session.personalTimeline = true;
+			replacement.session.setToolPermissionMode(old.getToolPermissionMode());
+			await bindSiblingRuntime(personalAgentId, replacement);
+			history.publish(next);
+		} catch (err) {
+			if (runtimeUnsubscribers.get(personalAgentId) !== detach) runtimeUnsubscribers.get(personalAgentId)?.();
+			if (detach) runtimeUnsubscribers.set(personalAgentId, detach);
+			await replacement.dispose();
+			throw err;
+		}
+		runtimes.set(personalAgentId, replacement);
+		detach?.();
+		await previous.dispose().catch((err) => process.stderr.write(String(err)));
+	}
 
 	const bindSiblingRuntime = async (agentId: string, sibling: AgentSessionRuntime): Promise<void> => {
 		let siblingSession = sibling.session;
@@ -584,6 +614,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
 		const id = command.id;
+		if ("agentId" in command && command.agentId === personalAgentId && rotation) await rotation;
 
 		if (command.type === "list_agent_tools") {
 			return success(id, command.type, { tools: listAgentTools(runtimeHost.session) });
@@ -611,23 +642,31 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						`Context source Agent not found: ${command.transientContextFromAgentId}`,
 					);
 				}
+				const personal = command.agentId === personalAgentId;
+				const history = personal && command.sessionPath ? new PersonalHistory(command.sessionPath) : undefined;
+				if (history) history.restore();
 				sibling = await runtimeHost.createSibling({
 					cwd: command.cwd,
 					persistentAgentId:
 						command.persistentAgentId ??
 						(contextSource ? loadPersistentAgent(contextSource.services.agentDir)?.id : undefined),
 					sessionId: command.sessionId,
-					sessionPath: command.sessionPath,
+					sessionPath: history?.current ?? command.sessionPath,
 					parentSession: command.parentSession,
 					inMemory: Boolean(contextSource),
 					excludeTools: command.agentId === personalAgentId ? ["write", "edit", "bash"] : undefined,
 					personalAssistant: command.agentId === personalAgentId,
 				});
 				if (command.agentId === personalAgentId) {
-					if (sibling.session.sessionId !== command.sessionId) {
+					if (
+						command.sessionId !== "nova-personal" ||
+						(!history && sibling.session.sessionId !== command.sessionId)
+					) {
 						throw new Error("The personal journal has an unexpected identity");
 					}
+					sibling.session.personalTimeline = true;
 					sibling.session.sessionManager.ensureJournalExists();
+					timeline = history ?? new PersonalHistory(sibling.session.sessionFile!);
 					if (sibling.session.sessionManager.getSessionName() !== "Nova") sibling.session.setSessionName("Nova");
 				}
 
@@ -661,8 +700,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				agentId: command.agentId,
 				personalTimeline: command.agentId === personalAgentId ? true : undefined,
 				persistentAgentId: loadPersistentAgent(sibling.services.agentDir)?.id,
-				sessionId: sibling.session.sessionId,
-				sessionFile: sibling.session.sessionFile,
+				sessionId: command.agentId === personalAgentId ? "nova-personal" : sibling.session.sessionId,
+				sessionFile: command.agentId === personalAgentId ? timeline?.anchor : sibling.session.sessionFile,
 			});
 		}
 
@@ -735,6 +774,29 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		}
 
 		const targetAgentId = command.agentId ?? "default";
+		const current = runtimes.get(targetAgentId);
+		if (
+			targetAgentId === personalAgentId &&
+			timeline &&
+			current?.session.isIdle &&
+			(command.type === "prompt" ||
+				(command.type === "append_custom_message" &&
+					(command.customType === "agent_task_result" || command.customType === "agent_task_batch_completed")))
+		) {
+			const session = current.session;
+			const usage = session.getContextUsage();
+			const replies = session.messages.filter(
+				(m) => m.role === "assistant" && m.content.some((b) => b.type === "text" && b.text.trim()),
+			).length;
+			if (needsRotation(replies, usage?.tokens ?? 0, usage?.contextWindow ?? 0)) {
+				rotation = rotate(current, timeline);
+				try {
+					await rotation;
+				} finally {
+					rotation = undefined;
+				}
+			}
+		}
 		const targetRuntime = runtimes.get(targetAgentId);
 		if (!targetRuntime) return error(id, command.type, `Agent not found: ${targetAgentId}`);
 		const session = targetRuntime.session;
@@ -755,7 +817,20 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "prompt": {
-				if (targetAgentId === personalAgentId && !session.isStreaming) session.refreshSystemPrompt();
+				if (targetAgentId === personalAgentId && timeline && !session.isStreaming) {
+					session.refreshSystemPrompt();
+					const activity = timeline.activity(session.sessionManager);
+					session.agent.state.messages = [
+						...session.messages.filter((m) => m.role !== "custom" || m.customType !== "nova.personal_activity"),
+						{
+							role: "custom",
+							customType: "nova.personal_activity",
+							content: activity,
+							display: false,
+							timestamp: Date.now(),
+						},
+					];
+				}
 				const lifecycle = lifecycles.get(targetAgentId)!;
 				const batchId = crypto.randomUUID();
 				const referencedPaths = await resolveFileReferences(targetRuntime.cwd, command.fileReferences ?? []);
@@ -874,14 +949,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						return error(id, "append_custom_message", "Timeline notes require a key and content");
 					}
 					const manager = session.sessionManager;
-					const exists = manager
-						.getBranch()
-						.some(
-							(entry) =>
-								entry.type === "custom" &&
-								entry.customType === command.customType &&
-								(entry.data as { key?: unknown } | undefined)?.key === key,
-						);
+					const exists =
+						timeline?.hasPastDelivery(command.customType, key) ||
+						manager
+							.getBranch()
+							.some(
+								(entry) =>
+									entry.type === "custom" &&
+									entry.customType === command.customType &&
+									(entry.data as { key?: unknown } | undefined)?.key === key,
+							);
 					if (!exists) manager.appendCustomEntry(command.customType, { key, content: command.content });
 					return success(id, "append_custom_message", { appended: !exists });
 				}
@@ -893,15 +970,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						: undefined;
 				const alreadyPresent = Boolean(
 					typeof messageKey === "string" &&
-						session.messages.some((message) => {
-							if (message.role !== "custom" || message.customType !== command.customType) return false;
-							const details = message.details;
-							if (!details || typeof details !== "object") return false;
-							const existing =
-								(details as { taskId?: unknown; batchId?: unknown }).taskId ??
-								(details as { batchId?: unknown }).batchId;
-							return existing === messageKey;
-						}),
+						((targetAgentId === personalAgentId && timeline?.hasPastDelivery(command.customType, messageKey)) ||
+							session.messages.some((message) => {
+								if (message.role !== "custom" || message.customType !== command.customType) return false;
+								const details = message.details;
+								if (!details || typeof details !== "object") return false;
+								const existing =
+									(details as { taskId?: unknown; batchId?: unknown }).taskId ??
+									(details as { batchId?: unknown }).batchId;
+								return existing === messageKey;
+							})),
 				);
 				if (!alreadyPresent) {
 					const send = () =>
@@ -991,6 +1069,25 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				const activeToolNames = new Set(session.getActiveToolNames());
 				const snapshot: RpcContextSnapshot = {
 					systemPrompt: session.contextSnapshotSystemPrompt,
+					personalContext:
+						targetAgentId === personalAgentId
+							? [
+									...(timeline
+										? [{ kind: "nova.activity_preview", content: timeline.activity(session.sessionManager) }]
+										: []),
+									...session.messages.flatMap((m) =>
+										m.role === "custom" &&
+										typeof m.content === "string" &&
+										[
+											"nova.personal_activity",
+											"nova.personal_bridge",
+											"nova_studio.heartbeat_context",
+										].includes(m.customType)
+											? [{ kind: m.customType, content: m.content }]
+											: [],
+									),
+								]
+							: undefined,
 					tools: session
 						.getAllTools()
 						.filter((tool) => activeToolNames.has(tool.name))
@@ -1189,11 +1286,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "set_feedback": {
-				const target = session.sessionManager.getEntry(command.entryId);
+				const feedbackManager =
+					targetAgentId === personalAgentId && timeline
+						? timeline.feedback(session.sessionManager, command.entryId)
+						: session.sessionManager;
+				const target = feedbackManager.getEntry(command.entryId);
 				if (!target || target.type !== "message" || target.message.role !== "assistant") {
 					return error(id, "set_feedback", "Feedback target must be an assistant message entry");
 				}
-				session.sessionManager.appendCustomEntry("nova_studio.feedback", {
+				feedbackManager.appendCustomEntry("nova_studio.feedback", {
 					targetEntryId: command.entryId,
 					rating: command.rating,
 				});
@@ -1253,8 +1354,18 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// Messages
 			// =================================================================
 
+			case "get_history_page":
 			case "get_messages": {
-				const branch = session.sessionManager.getBranch();
+				const page =
+					targetAgentId === personalAgentId
+						? timeline?.page(
+								session.sessionManager,
+								command.type === "get_history_page" ? command.before : undefined,
+							)
+						: undefined;
+				if (command.type === "get_history_page" && !page)
+					return error(id, command.type, "Personal history unavailable");
+				const branch = page?.branch ?? session.sessionManager.getBranch();
 				// Replay memory and delegated task events so the desktop can reconstruct
 				// the execution trajectory after a reload.
 				const messages = branch.flatMap((entry) => {
@@ -1302,7 +1413,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					if (data.rating === "up" || data.rating === "down") feedback[data.targetEntryId] = data.rating;
 					else delete feedback[data.targetEntryId];
 				}
-				return success(id, "get_messages", { messages, feedback });
+				return success(id, command.type, { messages, feedback, before: page?.before });
 			}
 
 			// =================================================================

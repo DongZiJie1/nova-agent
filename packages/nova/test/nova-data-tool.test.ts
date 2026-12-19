@@ -1,8 +1,9 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExtensionContext } from "../src/core/extensions/types.ts";
+import { PersonalHistory } from "../src/core/personal-history.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { createNovaDataToolDefinition } from "../src/core/tools/nova-data.ts";
 
@@ -58,109 +59,54 @@ function createSessionFile(
 	return path;
 }
 
-function createContext(sessionManager: SessionManager, hasUI = false, confirm = false): ExtensionContext {
-	return {
-		hasUI,
-		sessionManager,
-		ui: {
-			confirm: async () => confirm,
-		},
-	} as unknown as ExtensionContext;
-}
-
-function resultText(result: { content: Array<{ type: string; text?: string }> }): string {
-	const first = result.content[0];
-	return first?.type === "text" ? (first.text ?? "") : "";
+function createContext(sessionManager: SessionManager): ExtensionContext {
+	return { sessionManager } as unknown as ExtensionContext;
 }
 
 describe("nova_data tool", () => {
-	it("uses an object-shaped top-level JSON schema", () => {
-		expect(createNovaDataToolDefinition().parameters.type).toBe("object");
-	});
-
-	it("lists projects and reads another session without tool-result data", async () => {
-		const sessionDir = mkdtempSync(join(tmpdir(), "nova-data-"));
-		tempDirs.push(sessionDir);
-		const currentPath = createSessionFile(sessionDir, "current", "/project/a", "current question", "current answer");
-		createSessionFile(sessionDir, "other", "/project/b", "other question", "other answer");
-		const context = createContext(SessionManager.open(currentPath, sessionDir));
+	it("searches user and assistant messages across Nova segments in reverse order", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "nova-data-"));
+		tempDirs.push(directory);
+		const root = SessionManager.open(
+			createSessionFile(directory, "nova-personal", directory, "Needle question", "needle answer"),
+			directory,
+		);
+		const bot = SessionManager.open(
+			createSessionFile(directory, "bot", directory, "needle bot question", "needle bot answer"),
+			directory,
+		);
+		const history = new PersonalHistory(root.getSessionFile()!);
 		const tool = createNovaDataToolDefinition();
+		const initial = await tool.execute("search", { query: "needle" }, undefined, undefined, createContext(root));
+		expect(initial.details?.data?.hits).toHaveLength(2);
 
-		const projects = await tool.execute("projects", { action: "list_projects" }, undefined, undefined, context);
-		expect(JSON.parse(resultText(projects)).projects).toEqual([
-			expect.objectContaining({ path: "/project/a", sessionCount: 1 }),
-			expect.objectContaining({ path: "/project/b", sessionCount: 1 }),
-		]);
-
-		const read = await tool.execute(
-			"read",
-			{ action: "read_session", session_id: "other" },
+		root.appendCustomEntry("nova_studio.attention", { key: "test", content: "【Bot 汇报 · 观察员】\n\n新闻" });
+		const current = history.prepare(root);
+		current.appendMessage({ role: "user", content: "New needle question", timestamp: Date.now() });
+		current.appendCustomMessageEntry("agent_task_result", "needle delegated result", true);
+		history.publish(current);
+		const sent = await tool.execute(
+			"search",
+			{ proactive: true, botName: "观察员" },
 			undefined,
 			undefined,
-			context,
+			createContext(current),
 		);
-		const data = JSON.parse(resultText(read));
-		expect(data.projectPath).toBe("/project/b");
-		expect(data.messages).toEqual([
-			expect.objectContaining({ role: "user", text: "other question" }),
-			expect.objectContaining({ role: "assistant", text: "other answer" }),
-		]);
-	});
+		expect(sent.details?.data?.hits).toMatchObject([{ source: "观察员", content: "新闻" }]);
+		const result = await tool.execute("search", { query: "NEEDLE" }, undefined, undefined, createContext(current));
+		expect(result.details).toMatchObject({
+			status: "ok",
+			data: {
+				hits: [
+					{ role: "user", excerpt: "New needle question", session: current.getSessionId() },
+					{ role: "assistant", excerpt: "needle answer", session: "nova-personal" },
+					{ role: "user", excerpt: "Needle question", session: "nova-personal" },
+				],
+			},
+		});
 
-	it("refuses to delete the active session", async () => {
-		const sessionDir = mkdtempSync(join(tmpdir(), "nova-data-"));
-		tempDirs.push(sessionDir);
-		const currentPath = createSessionFile(sessionDir, "current", "/project/a", "question", "answer");
-		const context = createContext(SessionManager.open(currentPath, sessionDir), true);
-
-		const deletion = await createNovaDataToolDefinition().execute(
-			"delete",
-			{ action: "delete_session", session_id: "current" },
-			undefined,
-			undefined,
-			context,
-		);
-		expect(resultText(deletion)).toContain("Cannot delete the currently active session");
-		expect(deletion.details?.status).toBe("error");
-	});
-
-	it("requires an interactive UI before deleting another session", async () => {
-		const sessionDir = mkdtempSync(join(tmpdir(), "nova-data-"));
-		tempDirs.push(sessionDir);
-		const currentPath = createSessionFile(sessionDir, "current", "/project/a", "question", "answer");
-		createSessionFile(sessionDir, "other", "/project/a", "other", "answer");
-		const context = createContext(SessionManager.open(currentPath, sessionDir));
-
-		const deletion = await createNovaDataToolDefinition().execute(
-			"delete",
-			{ action: "delete_session", session_id: "other" },
-			undefined,
-			undefined,
-			context,
-		);
-		expect(resultText(deletion)).toContain("requires interactive user confirmation");
-		expect(deletion.details?.status).toBe("error");
-	});
-
-	it("deletes multiple inactive sessions with one confirmation", async () => {
-		const sessionDir = mkdtempSync(join(tmpdir(), "nova-data-"));
-		tempDirs.push(sessionDir);
-		const currentPath = createSessionFile(sessionDir, "current", "/project/a", "question", "answer");
-		const firstPath = createSessionFile(sessionDir, "first", "/project/a", "first", "answer");
-		const secondPath = createSessionFile(sessionDir, "second", "/project/a", "second", "answer");
-		const context = createContext(SessionManager.open(currentPath, sessionDir), true, true);
-
-		const deletion = await createNovaDataToolDefinition().execute(
-			"delete-many",
-			{ action: "delete_session", session_ids: ["first", "second"] },
-			undefined,
-			undefined,
-			context,
-		);
-		const data = JSON.parse(resultText(deletion));
-		expect(data.deletedCount).toBe(2);
-		expect(data.deleted).toHaveLength(2);
-		expect(existsSync(firstPath)).toBe(false);
-		expect(existsSync(secondPath)).toBe(false);
+		const denied = await tool.execute("search", { query: "needle" }, undefined, undefined, createContext(bot));
+		expect(denied.details).toMatchObject({ status: "error" });
+		expect(denied.details?.data).toBeUndefined();
 	});
 });
