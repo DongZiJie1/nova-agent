@@ -8,6 +8,7 @@ export interface PersistentAgent {
 	skills: string[];
 	instructions: string;
 	configDir: string;
+	rotationTokens?: number;
 }
 
 /** Resolve only canonical UUID profile identifiers; never accept arbitrary paths. */
@@ -39,6 +40,13 @@ export function loadPersistentAgent(agentDir: string): PersistentAgent | undefin
 	return {
 		id,
 		name: value.name,
+		rotationTokens:
+			typeof value.rotationTokens === "number" &&
+			Number.isInteger(value.rotationTokens) &&
+			value.rotationTokens >= 4096 &&
+			value.rotationTokens <= 2000000
+				? value.rotationTokens
+				: undefined,
 		tools: value.tools,
 		skills: value.skills,
 		instructions: readFileSync(join(agentDir, "AGENTS.md"), "utf8"),

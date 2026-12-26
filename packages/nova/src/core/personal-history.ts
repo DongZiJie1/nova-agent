@@ -4,10 +4,9 @@ import { basename, dirname, join } from "node:path";
 import { activityStores, boundary, localTime, report } from "./personal-activity.ts";
 import { type SessionEntry, SessionManager } from "./session-manager.ts";
 
-export function needsRotation(replies: number, tokens: number, window: number) {
+export function needsRotation(replies: number, tokens: number, window: number, limit = 150000) {
 	return (
-		replies >= 100 ||
-		tokens >= Math.min(150000, window > 0 ? window - Math.min(16384, Math.ceil(window / 4)) : 150000)
+		replies >= 100 || tokens >= Math.min(limit, window > 0 ? window - Math.min(16384, Math.ceil(window / 4)) : 150000)
 	);
 }
 
@@ -66,27 +65,36 @@ export class PersonalHistory {
 	}
 	private index: string;
 	readonly anchor: string;
-	constructor(anchor: string) {
+	readonly botId?: string;
+	readonly rootId: string;
+	constructor(anchor: string, botId?: string) {
+		if (botId && !/^[a-f0-9-]{36}$/.test(botId)) throw Error("Invalid Bot identity");
+		this.botId = botId;
+		this.rootId = botId ? `bot-${botId}` : "nova-personal";
+		const segment = new RegExp(String.raw`^\d[\dT.Z-]+_${this.rootId}-[a-f0-9-]{36}\.jsonl$`);
 		this.anchor = anchor;
 		this.index = `${anchor}.timeline.json`;
 		const names: unknown = existsSync(this.index) ? JSON.parse(readFileSync(this.index, "utf8")) : [];
-		if (
-			!Array.isArray(names) ||
-			names.some((n) => typeof n !== "string" || !/^\d[\dT.Z-]+_nova-personal-[a-f0-9-]{36}\.jsonl$/.test(n))
-		)
+		if (!Array.isArray(names) || names.some((n) => typeof n !== "string" || !segment.test(n)))
 			throw Error("Invalid personal timeline");
 		this.files = [anchor, ...names.map((n) => join(dirname(anchor), n))];
 	}
 	get current() {
 		return this.files.at(-1)!;
 	}
+	get archives() {
+		return this.files.slice(0, -1);
+	}
 	open(i: number) {
 		const path = this.files[i];
 		if (!path || !statSync(path).size) throw Error("Missing personal session");
 		const journal = SessionManager.open(path);
+		const owner = journal.getEntries().find((e) => e.type === "custom" && e.customType === "persistent_agent");
+		if (this.botId && (owner?.type !== "custom" || (owner.data as { id?: unknown })?.id !== this.botId))
+			throw Error("Invalid Bot session owner");
 		if (
 			i === 0
-				? journal.getSessionId() !== "nova-personal"
+				? journal.getSessionId() !== this.rootId
 				: !path.endsWith(`_${journal.getSessionId()}.jsonl`) ||
 					journal.getHeader()?.parentSession !== this.files[i - 1]
 		)
@@ -156,7 +164,7 @@ export class PersonalHistory {
 	prepare(manager: SessionManager) {
 		if (manager.getSessionFile() !== this.current) throw Error("Stale personal session");
 		const next = SessionManager.create(manager.getCwd(), dirname(this.anchor), {
-			id: `nova-personal-${randomUUID()}`,
+			id: `${this.rootId}-${randomUUID()}`,
 			parentSession: this.current,
 		});
 		const recent: string[] = [];
@@ -182,7 +190,8 @@ export class PersonalHistory {
 			source: r.source,
 			text: r.content.slice(0, 240),
 		}));
-		next.appendSessionInfo("Nova");
+		if (this.botId) next.appendCustomEntry("persistent_agent", { id: this.botId });
+		next.appendSessionInfo(this.botId ? (manager.getSessionName() ?? "Bot") : "Nova");
 		next.appendCustomEntry("nova.personal_anchor", this.anchor);
 		if (recent.length || sent.length)
 			next.appendCustomMessageEntry(
@@ -240,7 +249,7 @@ export class PersonalHistory {
 				...slice.reverse(),
 				...entries.filter((e) => e.type === "custom" && e.customType === "nova_studio.feedback"),
 			);
-			if (count >= 48) {
+			if (count >= 48 || this.botId) {
 				while (pos > 0 && !historyEntry(entries[pos - 1])) pos--;
 				return { branch, before: pos ? `${i}:${pos}` : i ? `${i - 1}:${Number.MAX_SAFE_INTEGER}` : undefined };
 			}

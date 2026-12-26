@@ -587,7 +587,8 @@ const hubDelegateTaskSchema = Type.Object({
 	task: Type.String({ description: "A self-contained task with all context the target agent needs." }),
 	agent_id: Type.Optional(
 		Type.String({
-			description: "Existing agent id to reuse. Omit this field to create a new child agent automatically.",
+			description:
+				"For an existing persistent Bot, use agent-bot- followed by its exact UUID from hub_update_bot list. Otherwise use an existing agent id. Omit this field to create a new child agent automatically.",
 		}),
 	),
 	continue_task_id: Type.Optional(
@@ -633,7 +634,7 @@ export function createHubDelegateTaskToolDefinition(): ToolDefinition<
 			"Delegate a new task or continue an existing work thread. Returns immediately; completed results are added to the delegating Agent's conversation.",
 		promptSnippet: "Delegate work to an existing or automatically created agent without blocking.",
 		promptGuidelines: [
-			"Use hub_delegate_task to start independent work. Include all necessary context because the target agent cannot see this conversation.",
+			"When delegating to a named Bot, resolve its UUID via hub_update_bot list and set agent_id to agent-bot-<UUID> to continue its current conversation. Use hub_delegate_task to start independent work. Include all necessary context because the target agent cannot see this conversation.",
 			"For an explicit follow-up on earlier work, pass continue_task_id from this conversation or a hub_list_agents task search. An idle Worker resumes its saved session with a new execution record.",
 			"For a status question, read the task history. Only delegate when the user requests work. Ask which thread they mean when the target is ambiguous.",
 			"Choose coding, research, memory, or general for independent delegated work when using Nova Studio.",

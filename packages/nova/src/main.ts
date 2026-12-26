@@ -827,7 +827,7 @@ export async function main(args: string[], options?: MainOptions) {
 			model: sessionOptions.model,
 			thinkingLevel: sessionOptions.thinkingLevel,
 			scopedModels: sessionOptions.scopedModels,
-			tools: persistent?.tools ?? sessionOptions.tools,
+			tools: persistent ? [...new Set([...persistent.tools, "nova_data"])] : sessionOptions.tools,
 			excludeTools: excludeTools
 				? [...(sessionOptions.excludeTools ?? []), ...excludeTools]
 				: sessionOptions.excludeTools,
@@ -851,13 +851,10 @@ export async function main(args: string[], options?: MainOptions) {
 		const transient = !sessionManager.isPersisted() && sessionManager.getSessionId().startsWith("temporary-");
 		const memorySettings = transient
 			? { ...baseMemorySettings, extraction: { ...baseMemorySettings.extraction, enabled: false, idleMinutes: 0 } }
-			: persistent
-				? {
-						...baseMemorySettings,
-						extraction: { ...baseMemorySettings.extraction, minUserTurns: 1, checkpointTurns: 1 },
-					}
-				: baseMemorySettings;
+			: baseMemorySettings;
+		const rotationOnly = !transient && Boolean(personalAssistant || persistent);
 		startMemoryForSession({
+			rotationOnly,
 			session: created.session,
 			agentDir,
 			cwd,
@@ -865,7 +862,7 @@ export async function main(args: string[], options?: MainOptions) {
 			settings: memorySettings,
 		});
 		// Transient attention and side questions can recall facts without writing new ones.
-		if (!transient) {
+		if (!transient && !rotationOnly) {
 			void startMemoryCompensation({
 				session: created.session,
 				agentDir,

@@ -1,4 +1,5 @@
 import { listAgentTools } from "../../core/agent-tool-catalog.ts";
+import { markRotation, resumeRotations } from "../../core/memory/rotation-memory.ts";
 import { listInstalledAgentSkills } from "../../core/persistent-agent-skills.ts";
 import { needsRotation, PersonalHistory } from "../../core/personal-history.ts";
 /**
@@ -502,33 +503,54 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const personalAgentId = "agent-nova-personal";
 	let timeline: PersonalHistory | undefined;
-	let rotation: Promise<void> | undefined;
-	async function rotate(previous: AgentSessionRuntime, history: PersonalHistory) {
+	const botHistories = new Map<string, PersonalHistory>();
+	const rotations = new Map<string, Promise<void>>();
+	const botProfiles = new Map<string, string>();
+	async function rollover(id: string, current: AgentSessionRuntime, history: PersonalHistory, reloadOnly = false) {
+		const pending = rotate(id, current, history, reloadOnly);
+		rotations.set(id, pending);
+		try {
+			await pending;
+		} finally {
+			rotations.delete(id);
+		}
+	}
+	async function rotate(
+		agentId: string,
+		previous: AgentSessionRuntime,
+		history: PersonalHistory,
+		reloadOnly: boolean,
+	) {
 		const old = previous.session;
-		const next = history.prepare(old.sessionManager);
-		if (old.model && old.model.id !== "unknown") next.appendModelChange(old.model.provider, old.model.id);
-		next.appendThinkingLevelChange(old.thinkingLevel);
+		const next = reloadOnly ? undefined : history.prepare(old.sessionManager);
+		if (next && old.model && old.model.id !== "unknown") next.appendModelChange(old.model.provider, old.model.id);
+		next?.appendThinkingLevelChange(old.thinkingLevel);
 		const replacement = await runtimeHost.createSibling({
 			cwd: previous.cwd,
-			sessionPath: next.getSessionFile(),
-			personalAssistant: true,
-			excludeTools: ["write", "edit", "bash"],
+			sessionPath: next?.getSessionFile() ?? history.current,
+			personalAssistant: !history.botId,
+			persistentAgentId: history.botId,
+			excludeTools: history.botId ? undefined : ["write", "edit", "bash"],
 		});
-		const detach = runtimeUnsubscribers.get(personalAgentId);
+		const detach = runtimeUnsubscribers.get(agentId);
 		try {
 			replacement.session.personalTimeline = true;
 			replacement.session.setToolPermissionMode(old.getToolPermissionMode());
-			await bindSiblingRuntime(personalAgentId, replacement);
-			history.publish(next);
+			await bindSiblingRuntime(agentId, replacement);
+			if (next) {
+				markRotation(history.current, old);
+				history.publish(next);
+			}
 		} catch (err) {
-			if (runtimeUnsubscribers.get(personalAgentId) !== detach) runtimeUnsubscribers.get(personalAgentId)?.();
-			if (detach) runtimeUnsubscribers.set(personalAgentId, detach);
+			if (runtimeUnsubscribers.get(agentId) !== detach) runtimeUnsubscribers.get(agentId)?.();
+			if (detach) runtimeUnsubscribers.set(agentId, detach);
 			await replacement.dispose();
 			throw err;
 		}
-		runtimes.set(personalAgentId, replacement);
+		runtimes.set(agentId, replacement);
 		detach?.();
 		await previous.dispose().catch((err) => process.stderr.write(String(err)));
+		if (next) resumeRotations(history, replacement.session, replacement.services.agentDir);
 	}
 
 	const bindSiblingRuntime = async (agentId: string, sibling: AgentSessionRuntime): Promise<void> => {
@@ -544,14 +566,16 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				commandContextActions: {
 					waitForIdle: () => siblingSession.waitForIdle(),
 					newSession: async (options) =>
-						agentId === personalAgentId ? { cancelled: true } : sibling.newSession(options),
+						agentId === personalAgentId || botHistories.has(agentId)
+							? { cancelled: true }
+							: sibling.newSession(options),
 					fork: async (entryId, options) => {
-						if (agentId === personalAgentId) return { cancelled: true };
+						if (agentId === personalAgentId || botHistories.has(agentId)) return { cancelled: true };
 						const result = await sibling.fork(entryId, options);
 						return { cancelled: result.cancelled };
 					},
 					navigateTree: async (targetId, options) =>
-						agentId === personalAgentId
+						agentId === personalAgentId || botHistories.has(agentId)
 							? { cancelled: true }
 							: siblingSession.navigateTree(targetId, {
 									summarize: options?.summarize,
@@ -560,7 +584,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 									label: options?.label,
 								}),
 					switchSession: async (sessionPath, options) =>
-						agentId === personalAgentId ? { cancelled: true } : sibling.switchSession(sessionPath, options),
+						agentId === personalAgentId || botHistories.has(agentId)
+							? { cancelled: true }
+							: sibling.switchSession(sessionPath, options),
 					reload: async () => siblingSession.reload(),
 				},
 				shutdownHandler: () => {},
@@ -614,7 +640,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
 		const id = command.id;
-		if ("agentId" in command && command.agentId === personalAgentId && rotation) await rotation;
+		if ("agentId" in command && command.agentId && rotations.has(command.agentId))
+			await rotations.get(command.agentId);
 
 		if (command.type === "list_agent_tools") {
 			return success(id, command.type, { tools: listAgentTools(runtimeHost.session) });
@@ -643,7 +670,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					);
 				}
 				const personal = command.agentId === personalAgentId;
-				const history = personal && command.sessionPath ? new PersonalHistory(command.sessionPath) : undefined;
+				const botId =
+					command.persistentAgentId && command.agentId === `agent-bot-${command.persistentAgentId}`
+						? command.persistentAgentId
+						: undefined;
+				if (botId && (command.sessionId !== `bot-${botId}` || contextSource)) throw Error("Invalid Bot session");
+				const history =
+					(personal || botId) && command.sessionPath ? new PersonalHistory(command.sessionPath, botId) : undefined;
 				if (history) history.restore();
 				sibling = await runtimeHost.createSibling({
 					cwd: command.cwd,
@@ -670,6 +703,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					if (sibling.session.sessionManager.getSessionName() !== "Nova") sibling.session.setSessionName("Nova");
 				}
 
+				if (botId) {
+					sibling.session.personalTimeline = true;
+					sibling.session.sessionManager.ensureJournalExists();
+					botProfiles.set(command.agentId, JSON.stringify(loadPersistentAgent(sibling.services.agentDir)));
+					botHistories.set(command.agentId, history ?? new PersonalHistory(sibling.session.sessionFile!, botId));
+				}
 				if (contextSource) {
 					// A side question must see exactly the live model context. Do not flatten
 					// it into text or persist a disposable clone to the session catalog.
@@ -690,6 +729,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			);
 			runtimeDepths.set(command.agentId, command.depth ?? 0);
 			await bindSiblingRuntime(command.agentId, sibling);
+			const journal = command.agentId === personalAgentId ? timeline : botHistories.get(command.agentId);
+			if (journal) resumeRotations(journal, sibling.session, sibling.services.agentDir);
 			if (command.noTools) {
 				// Side-question sessions must answer from context only; strip
 				// every active tool after extension binding so nothing can run.
@@ -700,8 +741,14 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				agentId: command.agentId,
 				personalTimeline: command.agentId === personalAgentId ? true : undefined,
 				persistentAgentId: loadPersistentAgent(sibling.services.agentDir)?.id,
-				sessionId: command.agentId === personalAgentId ? "nova-personal" : sibling.session.sessionId,
-				sessionFile: command.agentId === personalAgentId ? timeline?.anchor : sibling.session.sessionFile,
+				sessionId:
+					command.agentId === personalAgentId
+						? "nova-personal"
+						: (botHistories.get(command.agentId)?.rootId ?? sibling.session.sessionId),
+				sessionFile:
+					command.agentId === personalAgentId
+						? timeline?.anchor
+						: (botHistories.get(command.agentId)?.anchor ?? sibling.session.sessionFile),
 			});
 		}
 
@@ -720,6 +767,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			runtimeUnsubscribers.get(command.agentId)?.();
 			runtimeUnsubscribers.delete(command.agentId);
 			runtimes.delete(command.agentId);
+			botHistories.delete(command.agentId);
+			botProfiles.delete(command.agentId);
 			runtimeDepths.delete(command.agentId);
 			runtimeParents.delete(command.agentId);
 			runtimeRoots.delete(command.agentId);
@@ -775,9 +824,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 		const targetAgentId = command.agentId ?? "default";
 		const current = runtimes.get(targetAgentId);
+		const botHistory = botHistories.get(targetAgentId);
+		const history = targetAgentId === personalAgentId ? timeline : botHistory;
+		if (history && command.type === "new_session") {
+			if (!current?.session.isIdle) return error(id, command.type, "当前会话正在执行任务");
+			await rollover(targetAgentId, current, history);
+			return success(id, "new_session", { cancelled: false });
+		}
 		if (
-			targetAgentId === personalAgentId &&
-			timeline &&
+			history &&
 			current?.session.isIdle &&
 			(command.type === "prompt" ||
 				(command.type === "append_custom_message" &&
@@ -788,21 +843,21 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			const replies = session.messages.filter(
 				(m) => m.role === "assistant" && m.content.some((b) => b.type === "text" && b.text.trim()),
 			).length;
-			if (needsRotation(replies, usage?.tokens ?? 0, usage?.contextWindow ?? 0)) {
-				rotation = rotate(current, timeline);
-				try {
-					await rotation;
-				} finally {
-					rotation = undefined;
-				}
+			const profile = botHistory ? loadPersistentAgent(current.services.agentDir) : undefined;
+			const limit = profile?.rotationTokens;
+			if (needsRotation(botHistory ? 0 : replies, usage?.tokens ?? 0, usage?.contextWindow ?? 0, limit)) {
+				await rollover(targetAgentId, current, history);
+			} else if (profile && botProfiles.get(targetAgentId) !== JSON.stringify(profile)) {
+				await rollover(targetAgentId, current, history, true);
 			}
+			if (profile) botProfiles.set(targetAgentId, JSON.stringify(profile));
 		}
 		const targetRuntime = runtimes.get(targetAgentId);
 		if (!targetRuntime) return error(id, command.type, `Agent not found: ${targetAgentId}`);
 		const session = targetRuntime.session;
 
 		if (
-			targetAgentId === personalAgentId &&
+			(targetAgentId === personalAgentId || botHistory) &&
 			(command.type === "new_session" ||
 				command.type === "switch_session" ||
 				command.type === "fork" ||
@@ -1356,13 +1411,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_history_page":
 			case "get_messages": {
-				const page =
-					targetAgentId === personalAgentId
-						? timeline?.page(
-								session.sessionManager,
-								command.type === "get_history_page" ? command.before : undefined,
-							)
-						: undefined;
+				const page = history
+					? history.page(session.sessionManager, command.type === "get_history_page" ? command.before : undefined)
+					: undefined;
 				if (command.type === "get_history_page" && !page)
 					return error(id, command.type, "Personal history unavailable");
 				const branch = page?.branch ?? session.sessionManager.getBranch();

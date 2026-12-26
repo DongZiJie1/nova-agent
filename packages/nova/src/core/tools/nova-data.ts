@@ -31,7 +31,7 @@ export function createNovaDataToolDefinition(): ToolDefinition<typeof novaDataSc
 		name: "nova_data",
 		label: "nova_data",
 		description:
-			"Set proactive=true to list sent proactive messages by date, Bot or keyword without a required query. Search the user's conversation history with Nova by keyword across all segments of the personal timeline. Returns matching excerpts from user and Nova messages, newest first. Bot and delegated-task sessions are outside this search.",
+			"Set proactive=true to list sent proactive messages by date, Bot or keyword without a required query. Search the user's conversation history with Nova by keyword across all segments of the personal timeline. Returns matching excerpts from user and Nova messages, newest first. Inside a Bot, search only this Bot’s own conversation segments. Proactive report filters are for personal Nova only.",
 		promptSnippet: "Search past conversations with Nova by keyword.",
 		promptGuidelines: [
 			"Use nova_data with a query when recalling what the user or Nova said earlier. Repeat the same query and time filters with the returned next cursor to search older messages.",
@@ -49,8 +49,14 @@ export function createNovaDataToolDefinition(): ToolDefinition<typeof novaDataSc
 			try {
 				const current = sessionManager.getSessionFile();
 				const sessionId = sessionManager.getSessionId();
-				let anchor = sessionId === "nova-personal" ? current : undefined;
-				if (sessionId.startsWith("nova-personal-")) {
+				const owner = sessionManager
+					.getEntries()
+					.find((e) => e.type === "custom" && e.customType === "persistent_agent");
+				const botId = owner?.type === "custom" ? (owner.data as { id?: string })?.id : undefined;
+				if (owner && (!botId || proactive || botName)) throw Error("Bots may only search their own conversations");
+				const root = botId ? `bot-${botId}` : "nova-personal";
+				let anchor = sessionId === root ? current : undefined;
+				if (sessionId.startsWith(`${root}-`)) {
 					const anchorEntry = sessionManager
 						.getEntries()
 						.find((entry) => entry.type === "custom" && entry.customType === "nova.personal_anchor");
@@ -59,7 +65,8 @@ export function createNovaDataToolDefinition(): ToolDefinition<typeof novaDataSc
 				if (!anchor || dirname(anchor) !== sessionManager.getSessionDir()) {
 					throw new Error("Nova conversation search is available in the personal Nova conversation");
 				}
-				const history = new PersonalHistory(anchor);
+				const history = new PersonalHistory(anchor, botId);
+				history.restore();
 				if (history.current !== current) throw new Error("Stale personal history");
 				const data = proactive
 					? history.reports({ query, cursor, since, until, botName, limit })
