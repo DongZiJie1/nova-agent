@@ -92,6 +92,7 @@ export function createMemoryServiceForSession(options: {
 	cwd: string;
 	settingsManager: SettingsManager;
 	store?: FactStore;
+	rotationOnly?: boolean;
 	settings?: ResolvedMemorySettings;
 }): MemoryService | undefined {
 	const settings = options.settings ?? options.settingsManager.getMemorySettings();
@@ -100,6 +101,7 @@ export function createMemoryServiceForSession(options: {
 	const complete = createMemoryCompletion(options.session, settings, true);
 	if (complete === undefined) return undefined;
 	return new MemoryService({
+		rotationOnly: options.rotationOnly,
 		agentDir: options.agentDir,
 		cwd: options.cwd,
 		session: options.session,

@@ -52,9 +52,10 @@ type RpcSessionCommand =
 			fileReferences?: RpcFileReference[];
 			collaborationContext?: RpcCollaborationContext;
 			backgroundAgentIds?: string[];
+			/** Defaults to "steer" while a run is in progress. */
 			streamingBehavior?: "steer" | "followUp";
 	  }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; requireRunning?: boolean }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
 	| { id?: string; type: "summarize_task_result"; task: string; finalText: string }
 	| {
@@ -128,6 +129,7 @@ type RpcSessionCommand =
 
 	// Messages
 	| { id?: string; type: "get_messages" }
+	| { id?: string; type: "get_history_page"; before: string }
 
 	// Memory
 	| { id?: string; type: "get_memory_facts"; applicability?: FactApplicability }
@@ -216,6 +218,7 @@ export interface RpcSessionState {
 }
 
 export interface RpcContextSnapshot {
+	personalContext?: Array<{ kind: string; content: string }>;
 	systemPrompt: string;
 	tools: Array<{
 		name: string;

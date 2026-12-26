@@ -22,9 +22,8 @@ export interface ToolPermissionManagerOptions {
 }
 
 /**
- * Requests that never prompt, in any mode. `nova_data` is included as a whole
- * tool: session deletion does not need a second gate here because the tool runs
- * its own confirmation in every mode (see nova-data.ts).
+ * Requests that never prompt, in any mode. `nova_data` only searches the
+ * personal Nova conversation history.
  *
  * `todo` and the scheduled-task tools are included for the same reason: they
  * only write Nova's own agent-dir stores (`todos.json` / `scheduled-tasks.json`),

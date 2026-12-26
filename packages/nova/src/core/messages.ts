@@ -6,7 +6,24 @@
  */
 
 import type { AgentMessage } from "@dongzijie1/pi-agent-core";
-import type { ImageContent, Message, TextContent } from "@dongzijie1/pi-ai";
+import type { ImageContent, Message, TextContent, UserMessage } from "@dongzijie1/pi-ai";
+
+export interface SteeringUserMessage extends UserMessage {
+	steering: true;
+}
+
+function userContentForLlm(message: UserMessage): (TextContent | ImageContent)[] {
+	const content: (TextContent | ImageContent)[] =
+		typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+	if (!("steering" in message) || message.steering !== true) return content;
+	return [
+		{
+			type: "text",
+			text: "[User interjection during the current task] Incorporate the following message into your work. Preserve progress and continue any unfinished parts of the current task unless the user explicitly asks to stop, pause, or replace it.\n\n",
+		},
+		...content,
+	];
+}
 
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
 
@@ -169,11 +186,9 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 				// instead of acting on it.
 				const next = messages[i + 1];
 				if (typeof m.content === "string" && next?.role === "user") {
-					const nextContent =
-						typeof next.content === "string" ? [{ type: "text" as const, text: next.content }] : next.content;
 					result.push({
 						role: "user",
-						content: [...content, { type: "text" as const, text: "\n\n" }, ...nextContent],
+						content: [...content, { type: "text", text: "\n\n" }, ...userContentForLlm(next)],
 						timestamp: m.timestamp,
 					});
 					i++; // skip the merged user message
@@ -203,6 +218,12 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 				});
 				break;
 			case "user":
+				result.push(
+					"steering" in m && m.steering === true
+						? { role: "user", content: userContentForLlm(m), timestamp: m.timestamp }
+						: m,
+				);
+				break;
 			case "assistant":
 			case "toolResult":
 				result.push(m);

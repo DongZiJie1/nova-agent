@@ -2,7 +2,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@dongzijie1/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall, type Model } from "@dongzijie1/pi-ai";
+import { fauxAssistantMessage, fauxThinking, fauxToolCall, type Model } from "@dongzijie1/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import type { InputEvent } from "../../src/core/extensions/index.ts";
@@ -10,6 +10,14 @@ import type { PromptTemplate } from "../../src/core/prompt-templates.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import { createTestResourceLoader } from "../utilities.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
+}
 
 describe("AgentSession prompt characterization", () => {
 	const harnesses: Harness[] = [];
@@ -334,49 +342,93 @@ describe("AgentSession prompt characterization", () => {
 		await promptPromise;
 	});
 
-	it("throws when prompted during streaming without a streamingBehavior", async () => {
-		let releaseToolExecution: (() => void) | undefined;
-		const toolRelease = new Promise<void>((resolve) => {
-			releaseToolExecution = resolve;
-		});
+	it("queues a default interjection during thinking and delivers it with context after the current tool call", async () => {
+		const toolRelease = deferred();
+		const thinkingStarted = deferred();
+		const toolStarted = deferred();
+		const inputEvents: InputEvent[] = [];
 		const waitTool: AgentTool = {
 			name: "wait",
 			label: "Wait",
 			description: "Wait for release",
 			parameters: Type.Object({}),
 			execute: async () => {
-				await toolRelease;
+				await toolRelease.promise;
 				return {
 					content: [{ type: "text", text: "released" }],
 					details: {},
 				};
 			},
 		};
-		const harness = await createHarness({ tools: [waitTool] });
+		const harness = await createHarness({
+			tools: [waitTool],
+			tokensPerSecond: 80,
+			extensionFactories: [
+				(pi) =>
+					pi.on("input", (event) => {
+						inputEvents.push(event);
+					}),
+			],
+		});
 		harnesses.push(harness);
+		const modelTurns: Array<Array<{ role: string; text: string }>> = [];
 		harness.setResponses([
-			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
-			fauxAssistantMessage("done"),
+			(context) => {
+				modelTurns.push(context.messages.map((m) => ({ role: m.role, text: getMessageText(m) })));
+				return fauxAssistantMessage(
+					[
+						fauxThinking("I will finish planning the current task and then wait for the tool result."),
+						fauxToolCall("wait", {}),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			(context) => {
+				modelTurns.push(context.messages.map((m) => ({ role: m.role, text: getMessageText(m) })));
+				return fauxAssistantMessage("done");
+			},
 		]);
 
-		const sawToolStart = new Promise<void>((resolve) => {
-			const unsubscribe = harness.session.subscribe((event) => {
-				if (event.type === "tool_execution_start") {
-					unsubscribe();
-					resolve();
-				}
-			});
+		harness.session.subscribe((event) => {
+			if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
+				thinkingStarted.resolve();
+			}
+			if (event.type === "tool_execution_start") toolStarted.resolve();
 		});
 
 		const promptPromise = harness.session.prompt("start");
-		await sawToolStart;
+		try {
+			await thinkingStarted.promise;
+			await harness.session.prompt("also check the logs", {
+				contextMessages: [{ customType: "file_references", content: "logs.txt", display: false }],
+			});
+			expect(harness.eventsOfType("message_end")).toHaveLength(1);
+			expect(harness.session.getSteeringMessages()).toEqual(["also check the logs"]);
+			expect(inputEvents.map((event) => event.streamingBehavior)).toEqual([undefined, "steer"]);
+			await toolStarted.promise;
+			expect(modelTurns).toEqual([[{ role: "user", text: "start" }]]);
+		} finally {
+			toolRelease.resolve();
+			await promptPromise;
+		}
 
-		await expect(harness.session.prompt("second")).rejects.toThrow(
-			"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-		);
-
-		releaseToolExecution?.();
-		await promptPromise;
+		expect(modelTurns).toHaveLength(2);
+		expect(modelTurns[1]?.slice(-2)).toEqual([
+			{ role: "toolResult", text: "released" },
+			{
+				role: "user",
+				text: expect.stringMatching(
+					/logs\.txt[\s\S]*User interjection[\s\S]*continue any unfinished parts[\s\S]*also check the logs/,
+				),
+			},
+		]);
+		expect(
+			harness.sessionManager
+				.buildSessionContext()
+				.messages.filter((message) => message.role === "user")
+				.map(getMessageText),
+		).toEqual(["start", "also check the logs"]);
+		expect(harness.session.pendingMessageCount).toBe(0);
 	});
 
 	it("throws when prompting without a model", async () => {

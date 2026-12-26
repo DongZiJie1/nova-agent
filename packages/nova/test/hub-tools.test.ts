@@ -28,6 +28,29 @@ beforeEach(() => {
 });
 
 describe("asynchronous Agent tasks", () => {
+	it("routes a follow-up by task id and reports the existing run for an interjection", async () => {
+		const fetchMock = stubFetch({
+			task_id: "task-running",
+			agent_id: "agent-worker",
+			batch_id: "batch-running",
+			status: "interjection_queued",
+		});
+		const result = await createHubDelegateTaskToolDefinition().execute(
+			"t1",
+			{ task: "Also test expired tokens", continue_task_id: "task-original" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const [, init] = fetchCallArgs(fetchMock, 0);
+		expect(JSON.parse(init.body as string)).toMatchObject({ continue_task_id: "task-original" });
+		expect(result.details).toMatchObject({
+			taskId: "task-running",
+			batchId: "batch-running",
+			status: "interjection_queued",
+		});
+	});
+
 	it("delegates to a newly created agent and returns immediately", async () => {
 		const fetchMock = stubFetch({
 			task_id: "task-123",
@@ -186,6 +209,25 @@ describe("hub tools without hub env", () => {
 });
 
 describe("hub_list_agents", () => {
+	it("searches only the caller's delegated work", async () => {
+		const fetchMock = stubFetch({
+			tasks: [
+				{ taskId: "task-original", agentId: "agent-worker", status: "completed", delegatedTask: "Repair login" },
+			],
+		});
+		const result = await createHubListAgentsToolDefinition().execute(
+			"t1",
+			{ task_search: "login" },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const [url] = fetchCallArgs(fetchMock, 0);
+		expect(new URL(url).searchParams.get("parentAgentId")).toBe("agent-self1");
+		expect(new URL(url).searchParams.get("search")).toBe("login");
+		expect(resultText(result)).toContain("task-original");
+	});
+
 	it("lists only descendants returned for the current agent", async () => {
 		const fetchMock = stubFetch([
 			{

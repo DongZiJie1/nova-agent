@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe("todoPrompt", () => {
-	it("loads every todo and progress entry in list order with shorter text", () => {
+	it("includes every todo in list order with only recent progress and no descriptions", () => {
 		const directory = mkdtempSync(join(tmpdir(), "nova-todo-prompt-"));
 		directories.push(directory);
 		const items = Array.from({ length: 51 }, (_, index) => ({
@@ -21,9 +21,10 @@ describe("todoPrompt", () => {
 			progress: [
 				{
 					id: `progress_${index}_a`,
-					at: "2026-09-01T00:00:00.000Z",
-					content: "first checkpoint",
+					at: "2026-09-01T23:59:59.999Z",
+					content: "old checkpoint",
 					source: "user",
+					editedAt: "2026-09-08T00:00:00.000Z",
 				},
 				{
 					id: `progress_${index}_b`,
@@ -32,8 +33,14 @@ describe("todoPrompt", () => {
 					source: "agent",
 					percent: 50,
 				},
-			],
-			status: "pending",
+				{
+					id: `progress_${index}_future`,
+					at: "2026-09-09T00:00:00.001Z",
+					content: "future checkpoint",
+					source: "user",
+				},
+			].filter((entry) => index !== 0 || entry.id === "progress_0_a"),
+			status: index === 0 ? "abandoned" : "pending",
 			priority: "medium",
 			source: "user",
 			createdAt: "2026-09-01T00:00:00.000Z",
@@ -41,19 +48,25 @@ describe("todoPrompt", () => {
 			order: 50 - index,
 		}));
 		writeFileSync(join(directory, "todos.json"), JSON.stringify({ version: 1, items }));
-		const prompt = todoPrompt(directory);
+		const prompt = todoPrompt(directory, new Date("2026-09-09T00:00:00.000Z"));
 		expect(prompt).toContain("all 51 todos");
+		expect(prompt).toContain("Descriptions are omitted");
+		expect(prompt).toContain("past 7 days");
+		expect(prompt).toContain('action "get"');
+		expect(prompt).toContain('"todo_id"');
+		expect(prompt).not.toContain("old checkpoint");
+		expect(prompt).not.toContain("future checkpoint");
 		const summaries = JSON.parse(prompt!.split("\n")[2]);
 		expect(summaries.map((todo: { id: string }) => todo.id)).toEqual(items.map((todo) => todo.id).reverse());
+		for (const summary of summaries) {
+			expect(summary).not.toHaveProperty("description");
+			expect(summary).not.toHaveProperty("latestProgress");
+		}
 		expect(summaries[0]).toMatchObject({
-			description: `${"x".repeat(200)}…`,
-			progressCount: 2,
-			latestProgress: { id: "progress_50_b", content: `${"y".repeat(50)}…`, percent: 50 },
-			progress: [
-				{ id: "progress_50_a", content: "first checkpoint", source: "user" },
-				{ id: "progress_50_b", content: `${"y".repeat(50)}…`, source: "agent", percent: 50 },
-			],
+			progressCount: 3,
+			progress: [{ id: "progress_50_b", content: `${"y".repeat(50)}…`, source: "agent", percent: 50 }],
 		});
+		expect(summaries.at(-1)).toMatchObject({ id: "todo_0", status: "abandoned", progressCount: 1, progress: [] });
 	});
 
 	it("omits an empty todo list", () => {

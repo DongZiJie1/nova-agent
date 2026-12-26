@@ -128,7 +128,7 @@ describe("AgentSession concurrent prompt guard", () => {
 		return session;
 	}
 
-	it("should throw when prompt() called while streaming", async () => {
+	it("should queue a default interjection when prompt() is called while streaming", async () => {
 		await createSession();
 
 		// Start first prompt (don't await, it will block until abort)
@@ -140,10 +140,8 @@ describe("AgentSession concurrent prompt guard", () => {
 		// Verify we're streaming
 		expect(session.isStreaming).toBe(true);
 
-		// Second prompt should reject
-		await expect(session.prompt("Second message")).rejects.toThrow(
-			"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-		);
+		await session.prompt("Second message");
+		expect(session.getSteeringMessages()).toEqual(["Second message"]);
 
 		// Cleanup
 		await session.abort();

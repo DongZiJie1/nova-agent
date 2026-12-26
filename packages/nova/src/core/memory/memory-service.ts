@@ -73,6 +73,7 @@ function combineRetrievalQueries(queries: string[]): string {
 }
 
 export interface RunExtractionOptions {
+	rotationBatch?: boolean;
 	manager: SessionManager;
 	branch?: SessionEntry[];
 	settings: ResolvedMemorySettings;
@@ -210,6 +211,7 @@ export async function runExtraction(options: RunExtractionOptions): Promise<RunE
 
 	const extracted = await extractFacts({
 		entries: pending,
+		rotationBatch: options.rotationBatch,
 		context: {
 			agentExperience,
 			projectPath: project.path,
@@ -279,6 +281,7 @@ export interface MemorySessionRef {
 }
 
 export interface MemoryServiceOptions {
+	rotationOnly?: boolean;
 	agentDir: string;
 	cwd: string;
 	session: MemorySessionRef;
@@ -335,7 +338,7 @@ export class MemoryService {
 		this.ready = true;
 		const settings = this.options.settings;
 		if (!settings.enabled || !settings.facts.enabled) return;
-		if (settings.extraction.idleMinutes > 0) {
+		if (this.options.rotationOnly || settings.extraction.idleMinutes > 0) {
 			try {
 				initializeRecallAssessment(this.options.session.sessionManager);
 			} catch (error) {
@@ -349,6 +352,14 @@ export class MemoryService {
 				timeoutMs: settings.facts.selectionTimeoutMs + SELECTION_TIMEOUT_MARGIN_MS,
 				handler: (context) => this.onAfterUserMessage(context),
 			}),
+			hooks.register("session_end", {
+				name: HOOK_NAME,
+				timeoutMs: settings.extraction.sessionEndFlushMs + SESSION_END_TIMEOUT_MARGIN_MS,
+				handler: (context) => this.onSessionEnd(context),
+			}),
+		);
+		if (this.options.rotationOnly) return;
+		this.unsubscribers.push(
 			hooks.register("user_input", {
 				name: HOOK_NAME,
 				timeoutMs: HOOK_TIMEOUT_MS,
@@ -381,11 +392,6 @@ export class MemoryService {
 				name: HOOK_NAME,
 				timeoutMs: HOOK_TIMEOUT_MS,
 				handler: (context) => this.onBeforeCompaction(context),
-			}),
-			hooks.register("session_end", {
-				name: HOOK_NAME,
-				timeoutMs: settings.extraction.sessionEndFlushMs + SESSION_END_TIMEOUT_MARGIN_MS,
-				handler: (context) => this.onSessionEnd(context),
 			}),
 		);
 	}
@@ -440,7 +446,10 @@ export class MemoryService {
 		this.clearIdleTimer();
 
 		const loadedContext = this.options.getSelectionContext?.();
-		if (loadedContext?.systemPrompt && this.options.settings.extraction.idleMinutes > 0) {
+		if (
+			loadedContext?.systemPrompt &&
+			(this.options.rotationOnly || this.options.settings.extraction.idleMinutes > 0)
+		) {
 			const manager = context.session.sessionManager;
 			const previous = manager
 				.getBranch()

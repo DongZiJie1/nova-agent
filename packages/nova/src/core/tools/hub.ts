@@ -120,9 +120,137 @@ function truncateReply(text: string): { text: string; truncated: boolean } {
 	};
 }
 
+const hubManageBotsSchema = Type.Object({
+	action: Type.Union([Type.Literal("list_capabilities"), Type.Literal("create")]),
+	bot: Type.Optional(
+		Type.Object(
+			{
+				name: Type.String({ minLength: 1, maxLength: 80, description: "Display name of the Bot" }),
+				description: Type.String({ description: "Short description of the Bot's responsibility" }),
+				instructions: Type.String({
+					minLength: 1,
+					description:
+						"Persistent identity instructions in Markdown: role, methods, constraints, and expected outputs",
+				}),
+				tools: Type.Array(Type.String(), { description: "Exact names from the tool catalog; [] selects no tools" }),
+				skills: Type.Array(Type.String(), { description: "Exact names of installed skills; [] selects no skills" }),
+			},
+			{ description: "Required for create. Use list_capabilities before selecting tools and skills." },
+		),
+	),
+});
+
+export function createHubManageBotsToolDefinition(): ToolDefinition<typeof hubManageBotsSchema, unknown> {
+	return {
+		name: "hub_manage_bots",
+		label: "Bot",
+		description:
+			"Discover selectable tools and installed skills, or create a persistent Bot in Nova Studio's Bot page. A Bot is a reusable identity with its own instructions and memory. Discover capabilities first and respect the user’s selections and exclusions. Mention any unavailable capability. Creating a Bot saves its configuration without running it.",
+		promptSnippet: "Create a persistent Bot from the user's natural-language requirements.",
+		promptGuidelines: [
+			"When the user asks to create a permanent Bot or reusable Agent, use hub_manage_bots. Use hub_delegate_task for a task the user wants executed now.",
+			"Use list_capabilities to discover exact tool and installed skill names. For create, turn the user's description into identity instructions and select capabilities that fit the role. Honor explicit selections and exclusions. If a requested capability is missing, tell the user instead of substituting silently.",
+			"Report the saved Bot name and selected capabilities. The created Bot appears in the Bot sidebar page.",
+		],
+		parameters: hubManageBotsSchema,
+		async execute(_toolCallId, { action, bot }) {
+			const hub = readHubEnv();
+			if (!hub) throw new Error("Bot creation requires Nova Studio");
+			if (action === "create" && !bot) throw new Error("Supply the Bot configuration to create it");
+			const result =
+				action === "list_capabilities"
+					? await hubRequest("GET", "/bots/capabilities")
+					: await hubRequest("POST", "/bots", { source_agent_id: hub.agentId, input: bot });
+			if (!result.ok) {
+				const data = result.data as { error?: string } | null;
+				throw new Error(data?.error || `Bot request failed (HTTP ${result.status})`);
+			}
+			return { content: [{ type: "text", text: JSON.stringify(result.data) }], details: result.data };
+		},
+	};
+}
+
+const hubUpdateBotSchema = Type.Object({
+	action: Type.Union([Type.Literal("list"), Type.Literal("update"), Type.Literal("delete")]),
+	bot_id: Type.Optional(Type.String({ description: "Exact Bot id returned by list" })),
+	name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+	description: Type.Optional(Type.String({ description: "Replacement description; empty string clears it" })),
+	instructions: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description:
+				"Complete replacement identity instructions; preserve existing guidance unless the user requests its removal",
+		}),
+	),
+	tools: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Complete replacement tool selection; use capability catalog and preserve existing selections unless requested",
+		}),
+	),
+	skills: Type.Optional(
+		Type.Array(Type.String(), {
+			description:
+				"Complete replacement skill selection; use capability catalog and preserve existing selections unless requested",
+		}),
+	),
+});
+
+export function createHubUpdateBotToolDefinition(): ToolDefinition<typeof hubUpdateBotSchema, unknown> {
+	return {
+		name: "hub_update_bot",
+		label: "修改 Bot",
+		description:
+			"List and inspect persistent Bots, update their configuration, or delete a Bot. Updates preserve omitted fields, memories, and run history. Deletion removes the Bot identity and its stored memory.",
+		promptSnippet: "Find and update an existing Bot's basic information.",
+		promptGuidelines: [
+			"When the user asks to change an existing Bot, use hub_update_bot. List Bots first to identify the exact id and read current information. Ask if the target is ambiguous.",
+			"Update only requested fields. For an instruction change, preserve existing instructions and incorporate the user's requested change; send the full revised instructions. For tool or skill changes, use hub_manage_bots list_capabilities, preserve unrelated selections and send the complete revised list. Report what was saved.",
+			"Delete only when the user explicitly requests deletion of the identified Bot. Deletion removes its identity and memory; tell the user the outcome. Never delete to fulfill an edit request.",
+		],
+		parameters: hubUpdateBotSchema,
+		async execute(_toolCallId, { action, bot_id, name, description, instructions, tools, skills }) {
+			const hub = readHubEnv();
+			if (!hub) throw new Error("Bot updates require Nova Studio");
+			if (
+				action === "update" &&
+				(!bot_id ||
+					(name === undefined &&
+						description === undefined &&
+						instructions === undefined &&
+						tools === undefined &&
+						skills === undefined))
+			)
+				throw new Error("Provide a Bot id and at least one field to update");
+			if (action === "delete" && !bot_id) throw new Error("Provide the exact Bot id to delete");
+			const result =
+				action === "list"
+					? await hubRequest("GET", "/bots")
+					: action === "delete"
+						? await hubRequest("DELETE", `/bots/${encodeURIComponent(bot_id!)}`, { source_agent_id: hub.agentId })
+						: await hubRequest("PATCH", `/bots/${encodeURIComponent(bot_id!)}`, {
+								source_agent_id: hub.agentId,
+								update: { name, description, instructions, tools, skills },
+							});
+			if (!result.ok) {
+				const data = result.data as { error?: string } | null;
+				throw new Error(data?.error || `Bot request failed (HTTP ${result.status})`);
+			}
+			return { content: [{ type: "text", text: JSON.stringify(result.data) }], details: result.data };
+		},
+	};
+}
+
 // ─── hub_list_agents ───
 
-const hubListAgentsSchema = Type.Object({});
+const hubListAgentsSchema = Type.Object({
+	task_search: Type.Optional(
+		Type.String({
+			description:
+				"Search your delegated task history for an earlier assignment or result. Use an empty string for recent tasks.",
+		}),
+	),
+});
 
 export type HubListAgentsToolInput = Static<typeof hubListAgentsSchema>;
 
@@ -135,6 +263,7 @@ export interface HubListAgentsDetails {
 		cwd: string;
 		model: string | null;
 	}>;
+	tasks?: Array<{ taskId: string; agentId: string; status: string; delegatedTask: string; summary?: string }>;
 	error?: string;
 }
 
@@ -143,14 +272,42 @@ export function createHubListAgentsToolDefinition(): ToolDefinition<typeof hubLi
 		name: "hub_list_agents",
 		label: "hub_list_agents",
 		description:
-			"List only the child agents created under this Agent's conversation, including deeper descendants. Returns their id, parent, name, status, working directory, and model. Use for discovery, not for polling task completion; completed task results arrive automatically.",
-		promptSnippet: "List the child agents belonging to this Agent's conversation.",
+			"List child agents or search your delegated task history. Use task_search to locate an earlier task and its Worker for follow-up. Completed results arrive automatically.",
+		promptSnippet: "Find child Agents and earlier delegated work.",
 		parameters: hubListAgentsSchema,
-		async execute() {
+		async execute(_toolCallId, { task_search }) {
 			const hub = readHubEnv();
 			if (!hub) return noHubResult();
 
 			try {
+				if (task_search !== undefined) {
+					const query = new URLSearchParams({ parentAgentId: hub.agentId, search: task_search, limit: "12" });
+					const res = await hubRequest("GET", `/tasks?${query}`);
+					const data = res.data as { tasks?: NonNullable<HubListAgentsDetails["tasks"]>; error?: string };
+					if (!res.ok || !Array.isArray(data.tasks)) {
+						const message = data.error ?? `hub returned status ${res.status}`;
+						return {
+							content: [{ type: "text" as const, text: `Failed to search delegated tasks: ${message}` }],
+							details: { error: message },
+						};
+					}
+					const tasks = data.tasks.map(({ taskId, agentId, status, delegatedTask, summary }) => ({
+						taskId,
+						agentId,
+						status,
+						delegatedTask: delegatedTask.slice(0, 600),
+						summary: summary?.slice(0, 600),
+					}));
+					return {
+						content: [
+							{
+								type: "text" as const,
+								text: tasks.length ? JSON.stringify(tasks) : "No matching delegated tasks.",
+							},
+						],
+						details: { tasks },
+					};
+				}
 				const res = await hubRequest("GET", `/agents/${encodeURIComponent(hub.agentId)}/children`);
 				if (!res.ok || !Array.isArray(res.data)) {
 					const msg = (res.data as { error?: string })?.error ?? `hub returned status ${res.status}`;
@@ -430,9 +587,22 @@ const hubDelegateTaskSchema = Type.Object({
 	task: Type.String({ description: "A self-contained task with all context the target agent needs." }),
 	agent_id: Type.Optional(
 		Type.String({
-			description: "Existing agent id to reuse. Omit this field to create a new child agent automatically.",
+			description:
+				"For an existing persistent Bot, use agent-bot- followed by its exact UUID from hub_update_bot list. Otherwise use an existing agent id. Omit this field to create a new child agent automatically.",
 		}),
 	),
+	continue_task_id: Type.Optional(
+		Type.String({
+			description:
+				"Earlier task ID in the same work thread. Reopens its Worker session, or queues an interjection if that session is currently executing your task. Do not combine with agent_id.",
+		}),
+	),
+	worker_role: Type.Optional(
+		Type.Union([Type.Literal("coding"), Type.Literal("research"), Type.Literal("memory"), Type.Literal("general")], {
+			description: "Specialty for a new Nova background Worker.",
+		}),
+	),
+
 	cwd: Type.Optional(
 		Type.String({ description: "Working directory for a newly created agent. Defaults to the current directory." }),
 	),
@@ -461,15 +631,18 @@ export function createHubDelegateTaskToolDefinition(): ToolDefinition<
 		name: "hub_delegate_task",
 		label: "hub_delegate_task",
 		description:
-			"Delegate a self-contained task and return immediately. Provide agent_id to reuse an existing agent, or omit it to create a child agent automatically. The completed structured result is automatically added to the delegating Agent's conversation.",
+			"Delegate a new task or continue an existing work thread. Returns immediately; completed results are added to the delegating Agent's conversation.",
 		promptSnippet: "Delegate work to an existing or automatically created agent without blocking.",
 		promptGuidelines: [
-			"Use hub_delegate_task to start independent work. Include all necessary context because the target agent cannot see this conversation.",
+			"When delegating to a named Bot, resolve its UUID via hub_update_bot list and set agent_id to agent-bot-<UUID> to continue its current conversation. Use hub_delegate_task to start independent work. Include all necessary context because the target agent cannot see this conversation.",
+			"For an explicit follow-up on earlier work, pass continue_task_id from this conversation or a hub_list_agents task search. An idle Worker resumes its saved session with a new execution record.",
+			"For a status question, read the task history. Only delegate when the user requests work. Ask which thread they mean when the target is ambiguous.",
+			"Choose coding, research, memory, or general for independent delegated work when using Nova Studio.",
 			"After delegating, continue the current conversation or other useful work. Completed results are automatically added to this conversation.",
 			"Never wait for delegated work by running bash sleep, timers, retry loops, or repeated hub_list_agents calls. End the current turn or help the user with something else; the result will arrive as a SUB_AGENT message.",
 		],
 		parameters: hubDelegateTaskSchema,
-		async execute(_toolCallId, { task, agent_id, cwd, model, timeout_secs }) {
+		async execute(_toolCallId, { task, agent_id, continue_task_id, worker_role, cwd, model, timeout_secs }) {
 			const hub = readHubEnv();
 			if (!hub) return noHubResult();
 			const scoped = hubAgentContext.getStore();
@@ -495,6 +668,8 @@ export function createHubDelegateTaskToolDefinition(): ToolDefinition<
 				const res = await hubRequest("POST", "/tasks/delegate", {
 					task,
 					agent_id,
+					continue_task_id,
+					worker_role,
 					cwd: cwd ?? hubAgentContext.getStore()?.cwd ?? process.cwd(),
 					model,
 					timeout_secs: timeout_secs ?? 300,
@@ -507,6 +682,7 @@ export function createHubDelegateTaskToolDefinition(): ToolDefinition<
 				});
 				const data = res.data as {
 					task_id?: string;
+					batch_id?: string;
 					agent_id?: string;
 					created_agent?: boolean;
 					status?: string;
@@ -524,12 +700,15 @@ export function createHubDelegateTaskToolDefinition(): ToolDefinition<
 					content: [
 						{
 							type: "text" as const,
-							text: `Task ${data.task_id} is ${data.status ?? "running"} on agent ${data.agent_id}.`,
+							text:
+								data.status === "interjection_queued"
+									? `Follow-up queued as an interjection for task ${data.task_id} on agent ${data.agent_id}.`
+									: `Task ${data.task_id} is ${data.status ?? "running"} on agent ${data.agent_id}.`,
 						},
 					],
 					details: {
 						taskId: data.task_id,
-						batchId,
+						batchId: data.batch_id ?? batchId,
 						agentId: data.agent_id,
 						createdAgent: data.created_agent,
 						status: data.status,

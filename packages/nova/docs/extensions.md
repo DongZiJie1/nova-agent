@@ -897,7 +897,7 @@ nova.on("input", async (event, ctx) => {
   // event.images - attached images, if any
   // event.source - "interactive" (typed), "rpc" (API), or "extension" (via sendUserMessage)
   // event.streamingBehavior - "steer" | "followUp" | undefined
-  //   undefined when idle, "steer" for mid-stream interrupts,
+  //   undefined when idle, "steer" for interjections queued during a run,
   //   "followUp" for messages queued until the agent finishes
 
   // Transform: rewrite input before expansion
@@ -1420,17 +1420,17 @@ nova.sendUserMessage([
   { type: "image", source: { type: "base64", mediaType: "image/png", data: "..." } },
 ]);
 
-// During streaming - must specify delivery mode
-nova.sendUserMessage("Focus on error handling", { deliverAs: "steer" });
+// During streaming - queues as an interjection by default
+nova.sendUserMessage("Also check error handling");
 nova.sendUserMessage("And then summarize", { deliverAs: "followUp" });
 ```
 
 **Options:**
-- `deliverAs` - Required when agent is streaming:
-  - `"steer"` - Queues the message for delivery after the current assistant turn finishes executing its tool calls
+- `deliverAs` - Controls when a message sent during a run is delivered:
+  - `"steer"` (default) - Queues an interjection for delivery after the current model response and tool calls finish
   - `"followUp"` - Waits for agent to finish all tools
 
-When not streaming, the message is sent immediately and triggers a new turn. When streaming without `deliverAs`, throws an error.
+When idle, the message is sent immediately and starts a new run.
 
 See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a complete example.
 

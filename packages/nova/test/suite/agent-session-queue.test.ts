@@ -105,7 +105,10 @@ describe("AgentSession queue characterization", () => {
 			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
 			(context) => {
 				const sawSteer = context.messages.some(
-					(message) => message.role === "user" && getMessageText(message) === "steer now",
+					(message) =>
+						message.role === "user" &&
+						getMessageText(message).includes("[User interjection") &&
+						getMessageText(message).endsWith("steer now"),
 				);
 				return fauxAssistantMessage(sawSteer ? "saw steer" : "missing steer");
 			},
@@ -215,7 +218,7 @@ describe("AgentSession queue characterization", () => {
 			(context) => {
 				batchedUserMessages = context.messages
 					.filter((message) => message.role === "user")
-					.map((message) => getMessageText(message));
+					.map((message) => getMessageText(message).split("\n").at(-1) ?? "");
 				return fauxAssistantMessage("batched steer response");
 			},
 		]);

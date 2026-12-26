@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added delegated task history search and follow-ups that resume the original Worker session or interject into its active execution.
 - Added persistent Agent identities for multiplexed RPC sessions, with per-Agent instructions, tool and Skill allowlists, isolated memory tools, identity-aware startup compensation, and identity restoration from saved sessions.
 
 - Added internal ordered lifecycle hooks with per-handler timeouts and error isolation, session timing/tool/memory statistics, and local end records with startup recovery for interrupted sessions.
@@ -16,8 +17,13 @@
 - Added extraction budgets (`memory.extraction.minUserTurns` default `2`, `memory.extraction.maxFactsPerDay` default `30` with `0` disabling the cap) and review frequency (`memory.review.minNewFacts` default `3`).
 - Added a `deepseek` web search provider backed by the DeepSeek Search API (`POST /v1/tools/search`), reusing the DeepSeek credential stored in `auth.json` by `/login` or `DEEPSEEK_API_KEY`. Results prefer DeepSeek's short snippet and fall back to its long summary; a custom `baseUrl` points it at a gateway. See [docs/web-search.md](docs/web-search.md).
 
+- Added a `delete` action to the `todo` tool to remove an entire todo and its progress history after interactive confirmation.
+
 ### Changed
 
+- Gave the Studio personal Nova a dedicated assistant prompt focused on brief replies, continuity, and delegation.
+- Removed file-writing and shell tools from the Studio personal Nova. Background Agents retain their own tool configuration.
+- Messages sent while Nova is running now queue as interjections by default. After the current model response and its tool calls finish, Nova labels the message in model context and asks the model to continue unfinished work. Explicit follow-ups still wait for the run to finish.
 - Changed the default tool permission mode from `ask` to `allow` (全部放行). Tools run without confirmation unless the user selects `ask`/`edits` via `--permission-mode`, settings, or `/permission`.
 - Changed the model to stop writing the user profile directly. Profile edits now go through the settings interface or the review flow, so the model can no longer rewrite what the user stored about themselves.
 - Changed memory extraction to record only the user's side of a conversation: what they asked for, decided, preferred, rejected, or corrected. What the assistant changed, ran, searched, or found, unaccepted proposals, repository state, and task summaries are no longer stored as facts; feedback on the assistant's behaviour becomes a rule for future sessions.

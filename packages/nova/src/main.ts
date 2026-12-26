@@ -43,8 +43,10 @@ import {
 } from "./core/session-cwd.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
+import { PERSONAL_ASSISTANT_SYSTEM_PROMPT } from "./core/system-prompt.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { todoPrompt } from "./core/todo-prompt.ts";
+import { createHubManageBotsToolDefinition, createHubUpdateBotToolDefinition } from "./core/tools/hub.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { UserMemoryStore } from "./core/user-memory.ts";
 import { builtInExtensions } from "./extensions/index.ts";
@@ -665,6 +667,8 @@ export async function main(args: string[], options?: MainOptions) {
 		sessionManager,
 		sessionStartEvent,
 		projectTrustContext,
+		excludeTools,
+		personalAssistant,
 	}) => {
 		const identity = sessionManager
 			.getEntries()
@@ -753,6 +757,12 @@ export async function main(args: string[], options?: MainOptions) {
 				noThemes: parsed.noThemes,
 				noContextFiles: parsed.noContextFiles,
 				systemPrompt: parsed.systemPrompt,
+				systemPromptOverride: personalAssistant
+					? (base) =>
+							base
+								? `${PERSONAL_ASSISTANT_SYSTEM_PROMPT}\n\nAdditional local guidance:\n${base}`
+								: PERSONAL_ASSISTANT_SYSTEM_PROMPT
+					: undefined,
 				appendSystemPrompt: parsed.appendSystemPrompt,
 				extensionFactories,
 			},
@@ -817,10 +827,19 @@ export async function main(args: string[], options?: MainOptions) {
 			model: sessionOptions.model,
 			thinkingLevel: sessionOptions.thinkingLevel,
 			scopedModels: sessionOptions.scopedModels,
-			tools: persistent?.tools ?? sessionOptions.tools,
-			excludeTools: sessionOptions.excludeTools,
+			tools: persistent ? [...new Set([...persistent.tools, "nova_data"])] : sessionOptions.tools,
+			excludeTools: excludeTools
+				? [...(sessionOptions.excludeTools ?? []), ...excludeTools]
+				: sessionOptions.excludeTools,
 			noTools: sessionOptions.noTools,
-			customTools: sessionOptions.customTools,
+			customTools:
+				personalAssistant && process.env.NOVA_HUB_URL && !sessionOptions.noTools
+					? [
+							...(sessionOptions.customTools ?? []),
+							createHubManageBotsToolDefinition(),
+							createHubUpdateBotToolDefinition(),
+						]
+					: sessionOptions.customTools,
 			toolPermissionMode: sessionOptions.toolPermissionMode,
 		});
 		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
@@ -829,27 +848,29 @@ export async function main(args: string[], options?: MainOptions) {
 		}
 
 		// Memory extraction runs in the background: setup never throws and never blocks session startup.
-		const memorySettings = persistent
-			? {
-					...baseMemorySettings,
-					extraction: { ...baseMemorySettings.extraction, minUserTurns: 1, checkpointTurns: 1 },
-				}
+		const transient = !sessionManager.isPersisted() && sessionManager.getSessionId().startsWith("temporary-");
+		const memorySettings = transient
+			? { ...baseMemorySettings, extraction: { ...baseMemorySettings.extraction, enabled: false, idleMinutes: 0 } }
 			: baseMemorySettings;
+		const rotationOnly = !transient && Boolean(personalAssistant || persistent);
 		startMemoryForSession({
+			rotationOnly,
 			session: created.session,
 			agentDir,
 			cwd,
 			settingsManager: runtimeSettingsManager,
 			settings: memorySettings,
 		});
-		// Startup compensation for killed sessions: one scan per session directory per process, never awaited.
-		void startMemoryCompensation({
-			session: created.session,
-			agentDir,
-			sessionDir: sessionManager.getSessionDir(),
-			settingsManager: runtimeSettingsManager,
-			settings: memorySettings,
-		});
+		// Transient attention and side questions can recall facts without writing new ones.
+		if (!transient && !rotationOnly) {
+			void startMemoryCompensation({
+				session: created.session,
+				agentDir,
+				sessionDir: sessionManager.getSessionDir(),
+				settingsManager: runtimeSettingsManager,
+				settings: memorySettings,
+			});
+		}
 
 		return {
 			...created,

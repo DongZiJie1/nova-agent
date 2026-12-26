@@ -332,8 +332,10 @@ function parseExtractedFact(value: unknown): ExtractedFact | undefined {
 	return fact;
 }
 
-function parseExtractedFacts(raw: string): ExtractedFact[] {
+function parseExtractedFacts(raw: string, strict = false): ExtractedFact[] {
 	const payload = parseJsonPayload(raw);
+	if (strict && !Array.isArray(payload) && !(isRecord(payload) && Array.isArray(payload.facts)))
+		throw Error("Invalid rotation extraction response");
 	const facts: ExtractedFact[] = [];
 	for (const candidate of factCandidates(payload)) {
 		const fact = parseExtractedFact(candidate);
@@ -417,6 +419,7 @@ function filterExtractedFacts(
  * 空对话返回空数组且不调用模型；模型抛错原样向上抛（由调用方决定重试与记录）。
  */
 export async function extractFacts(input: {
+	rotationBatch?: boolean;
 	entries: SessionEntry[];
 	context: ExtractionContext;
 	settings: ResolvedMemorySettings;
@@ -444,9 +447,13 @@ export async function extractFacts(input: {
 			? prefix
 			: undefined;
 
+	const limit = input.settings.extraction.maxInputChars;
 	const truncated = sharedPrefix
 		? conversation
-		: truncateInputTail(conversation, input.settings.extraction.maxInputChars);
+		: input.rotationBatch && conversation.length > limit
+			? conversation.slice(0, Math.floor(limit / 2)) +
+				truncateInputTail(conversation.slice(Math.floor(limit / 2)), Math.ceil(limit / 2))
+			: truncateInputTail(conversation, limit);
 	if (truncated !== conversation) {
 		input.onDiagnostic?.(
 			`[memory] extraction input truncated to ${input.settings.extraction.maxInputChars} characters`,
@@ -473,7 +480,7 @@ export async function extractFacts(input: {
 		prefix: sharedPrefix,
 		signal: input.signal,
 	});
-	const outcome = filterExtractedFacts(parseExtractedFacts(raw), input.context, input.settings);
+	const outcome = filterExtractedFacts(parseExtractedFacts(raw, input.rotationBatch), input.context, input.settings);
 	for (const fact of outcome.kept) {
 		fact.sourceEntryIds = (fact.sourceEntryIds ?? []).filter((id) => visibleUserIds.has(id));
 	}

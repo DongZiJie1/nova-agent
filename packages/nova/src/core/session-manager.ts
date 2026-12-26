@@ -1013,6 +1013,20 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
+	/** Persist the journal before the first model reply, including a header-only journal. */
+	ensureJournalExists(): void {
+		if (!this.persist || !this.sessionFile || this.flushed) return;
+		const fd = openSync(this.sessionFile, "wx", 0o600);
+		try {
+			for (const entry of this.fileEntries) {
+				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+			}
+		} finally {
+			closeSync(fd);
+		}
+		this.flushed = true;
+	}
+
 	_persist(entry: SessionEntry): void {
 		if (!this.persist || !this.sessionFile) return;
 
@@ -1028,15 +1042,7 @@ export class SessionManager {
 		}
 
 		if (!this.flushed) {
-			const fd = openSync(this.sessionFile, "wx");
-			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
-				}
-			} finally {
-				closeSync(fd);
-			}
-			this.flushed = true;
+			this.ensureJournalExists();
 		} else {
 			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
 		}

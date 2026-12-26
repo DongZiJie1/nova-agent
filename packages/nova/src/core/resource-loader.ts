@@ -287,7 +287,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 
 	getAppendSystemPrompt(): string[] {
-		return this.appendSystemPrompt;
+		return this.appendSystemPromptOverride?.([...this.appendSystemPrompt]) ?? this.appendSystemPrompt;
 	}
 
 	extendResources(paths: ResourceExtensionPaths): void {
@@ -486,9 +486,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const baseAppend = appendSources
 			.map((s) => resolvePromptInput(s, "append system prompt"))
 			.filter((s): s is string => s !== undefined);
-		this.appendSystemPrompt = this.appendSystemPromptOverride
-			? this.appendSystemPromptOverride(baseAppend)
-			: baseAppend;
+		this.appendSystemPrompt = baseAppend;
 		this.loaded = true;
 	}
 
