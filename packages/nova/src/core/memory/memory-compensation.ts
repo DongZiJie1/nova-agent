@@ -89,6 +89,8 @@ function scanSession(sessionFile: string, persistentAgentId?: string): ScannedSe
 		return undefined;
 	}
 	const loaded = loadEntriesFromFile(sessionFile);
+	if (loaded.some((e) => e.type === "session" && /^(nova-personal|bot-[0-9a-f-]{36})(-|$)/i.test(e.id)))
+		return undefined;
 	const entries: SessionEntry[] = loaded.filter((entry) => entry.type !== "session");
 	const identity = entries.find((entry) => entry.type === "custom" && entry.customType === "persistent_agent");
 	const identityId = identity?.type === "custom" ? (identity.data as { id?: unknown } | undefined)?.id : undefined;

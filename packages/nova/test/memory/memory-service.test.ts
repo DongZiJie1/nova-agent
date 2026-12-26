@@ -16,6 +16,7 @@ import {
 	type MemorySessionRef,
 } from "../../src/core/memory/memory-service.ts";
 import { type MemorySettings, resolveMemorySettings } from "../../src/core/memory/memory-settings.ts";
+import { rotationPrefixes } from "../../src/core/memory/rotation-memory.ts";
 import { SuggestionStore } from "../../src/core/memory/suggestion-store.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { UserMemoryStore } from "../../src/core/user-memory.ts";
@@ -60,6 +61,7 @@ interface Harness {
 }
 
 interface HarnessOptions {
+	rotationOnly?: boolean;
 	complete: ExtractionCompletion;
 	settings?: MemorySettings;
 	getSelectionContext?: () => { systemPrompt: string };
@@ -79,6 +81,7 @@ function createHarness(options: HarnessOptions): Harness {
 		hookErrors.push({ message, error });
 	});
 	const service = new MemoryService({
+		rotationOnly: options.rotationOnly,
 		agentDir,
 		cwd,
 		session,
@@ -1200,4 +1203,29 @@ describe("MemoryService after_user_message injection", () => {
 			expect(prompt.candidates.map((candidate) => candidate.id)).not.toContain(id);
 		}
 	});
+});
+
+it("defers timeline consolidation through checkpoints, idle, compaction and shutdown", async () => {
+	const complete = vi.fn(async () => '{"facts":[]}');
+	const h = createHarness({
+		rotationOnly: true,
+		complete,
+		settings: { extraction: { checkpointTurns: 1, idleMinutes: 1 } },
+	});
+	h.service.start();
+	appendUser(h.manager, F1);
+	appendAssistant(h.manager, "Ok");
+	for (const event of ["turn_end", "agent_idle", "session_idle_timeout", "before_compaction", "session_end"] as const)
+		await emit(h.hooks, event, h.session);
+	expect(complete).not.toHaveBeenCalled();
+	expect(markerCount(h.manager)).toBe(0);
+});
+
+it("keeps complete turns across long archived conversations", () => {
+	const manager = SessionManager.inMemory();
+	for (const text of [F1, F2, F3]) {
+		appendUser(manager, text.repeat(300));
+		appendAssistant(manager, "ok");
+	}
+	expect([...rotationPrefixes(manager.getBranch(), 16000)].map((branch) => branch.length)).toEqual([2, 4, 6]);
 });

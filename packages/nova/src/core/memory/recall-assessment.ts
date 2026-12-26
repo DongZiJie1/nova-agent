@@ -33,7 +33,7 @@ function messageText(entry: SessionEntry, recallOnly = false): string {
 	return contentText(message.content);
 }
 
-function assessmentStart(branch: SessionEntry[]): number {
+export function assessmentStart(branch: SessionEntry[]): number {
 	for (const entry of branch.slice().reverse()) {
 		if (entry.type !== "custom" || entry.customType !== ASSESSMENT_TYPE) continue;
 		const data = entry.data as { throughEntryId?: string } | undefined;
