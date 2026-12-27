@@ -55,6 +55,7 @@ describe("regression #5109: exclude tools", () => {
 				"bash",
 				"dynamic_tool",
 				"edit",
+				"experiment",
 				"fetch_url",
 				"nova_data",
 				"query_scheduled_tasks",

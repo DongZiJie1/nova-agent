@@ -143,6 +143,7 @@ import { createSearchMemoryToolDefinition } from "../memory/tools/search-memory.
 import { createAskUserQuestionToolDefinition } from "./ask-user-question.ts";
 import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
 import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
+import { createExperimentToolDefinition } from "./experiment.ts";
 import { createFetchUrlToolDefinition } from "./fetch-url.ts";
 import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";
 import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
@@ -169,6 +170,7 @@ export type ToolName =
 	| "ls"
 	| "nova_data"
 	| "todo"
+	| "experiment"
 	| "query_scheduled_tasks"
 	| "write_scheduled_task"
 	| "ask_user_question"
@@ -189,6 +191,7 @@ export const allToolNames: Set<ToolName> = new Set([
 	"ls",
 	"nova_data",
 	"todo",
+	"experiment",
 	"query_scheduled_tasks",
 	"write_scheduled_task",
 	"ask_user_question",
@@ -233,6 +236,8 @@ export function createToolDefinition(toolName: ToolName, cwd: string, options?: 
 			return createNovaDataToolDefinition();
 		case "todo":
 			return createTodoToolDefinition();
+		case "experiment":
+			return createExperimentToolDefinition();
 		case "query_scheduled_tasks":
 			return createQueryScheduledTasksToolDefinition();
 		case "write_scheduled_task":
@@ -278,6 +283,8 @@ export function createTool(toolName: ToolName, cwd: string, options?: ToolsOptio
 			return wrapToolDefinition(createNovaDataToolDefinition());
 		case "todo":
 			return wrapToolDefinition(createTodoToolDefinition());
+		case "experiment":
+			return wrapToolDefinition(createExperimentToolDefinition());
 		case "query_scheduled_tasks":
 			return wrapToolDefinition(createQueryScheduledTasksToolDefinition());
 		case "write_scheduled_task":
@@ -332,6 +339,7 @@ export function createAllToolDefinitions(cwd: string, options?: ToolsOptions): R
 		ls: createLsToolDefinition(cwd, options?.ls),
 		nova_data: createNovaDataToolDefinition(),
 		todo: createTodoToolDefinition(),
+		experiment: createExperimentToolDefinition(),
 		query_scheduled_tasks: createQueryScheduledTasksToolDefinition(),
 		write_scheduled_task: createWriteScheduledTaskToolDefinition(),
 		ask_user_question: createAskUserQuestionToolDefinition(),
@@ -374,6 +382,7 @@ export function createAllTools(cwd: string, options?: ToolsOptions): Record<Tool
 		ls: createLsTool(cwd, options?.ls),
 		nova_data: wrapToolDefinition(createNovaDataToolDefinition()),
 		todo: wrapToolDefinition(createTodoToolDefinition()),
+		experiment: wrapToolDefinition(createExperimentToolDefinition()),
 		query_scheduled_tasks: wrapToolDefinition(createQueryScheduledTasksToolDefinition()),
 		write_scheduled_task: wrapToolDefinition(createWriteScheduledTaskToolDefinition()),
 		ask_user_question: wrapToolDefinition(createAskUserQuestionToolDefinition()),
@@ -401,6 +410,7 @@ export function createDefaultActiveToolNames(): ToolName[] {
 		"ask_user_question",
 		"nova_data",
 		"todo",
+		"experiment",
 		"query_scheduled_tasks",
 		"write_scheduled_task",
 		"remember",

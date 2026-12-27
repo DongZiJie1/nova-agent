@@ -1584,6 +1584,9 @@ export class AgentSession {
 			}
 			this._pendingNextTurnMessages = [];
 
+			// Refresh the catalog snapshot before extensions see the turn's system prompt.
+			if (this.getActiveToolNames().includes("experiment")) this.refreshSystemPrompt();
+
 			// Emit before_agent_start extension event
 			const result = await this._extensionRunner.emitBeforeAgentStart(
 				expandedText,

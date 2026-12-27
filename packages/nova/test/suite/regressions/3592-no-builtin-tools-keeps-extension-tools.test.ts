@@ -83,6 +83,7 @@ describe("regression #3592: no-builtin-tools keeps extension tools enabled", () 
 			"bash",
 			"dynamic_tool",
 			"edit",
+			"experiment",
 			"fetch_url",
 			"find",
 			"grep",

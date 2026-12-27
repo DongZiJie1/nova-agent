@@ -24,6 +24,7 @@ import {
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
+import { experimentPrompt } from "./core/experiment-store.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
@@ -745,7 +746,14 @@ export async function main(args: string[], options?: MainOptions) {
 				appendSystemPromptOverride: (base) => {
 					const userMemory = new UserMemoryStore(agentDir).toPrompt();
 					const todos = persistent ? "" : todoPrompt(agentDir);
-					return [...base, ...(userMemory ? [userMemory] : []), ...(todos ? [todos] : [])];
+					const experiments =
+						!persistent || persistent.tools.includes("experiment") ? experimentPrompt(getAgentDir()) : undefined;
+					return [
+						...base,
+						...(userMemory ? [userMemory] : []),
+						...(todos ? [todos] : []),
+						...(experiments ? [experiments] : []),
+					];
 				},
 				additionalExtensionPaths: resolvedExtensionPaths,
 				additionalSkillPaths: resolvedSkillPaths,
