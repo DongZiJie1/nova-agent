@@ -46,7 +46,6 @@ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts"
 import { SettingsManager } from "./core/settings-manager.ts";
 import { PERSONAL_ASSISTANT_SYSTEM_PROMPT } from "./core/system-prompt.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
-import { todoPrompt } from "./core/todo-prompt.ts";
 import { createHubManageBotsToolDefinition, createHubUpdateBotToolDefinition } from "./core/tools/hub.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { UserMemoryStore } from "./core/user-memory.ts";
@@ -745,15 +744,9 @@ export async function main(args: string[], options?: MainOptions) {
 					: undefined,
 				appendSystemPromptOverride: (base) => {
 					const userMemory = new UserMemoryStore(agentDir).toPrompt();
-					const todos = persistent ? "" : todoPrompt(agentDir);
 					const experiments =
 						!persistent || persistent.tools.includes("experiment") ? experimentPrompt(getAgentDir()) : undefined;
-					return [
-						...base,
-						...(userMemory ? [userMemory] : []),
-						...(todos ? [todos] : []),
-						...(experiments ? [experiments] : []),
-					];
+					return [...base, ...(userMemory ? [userMemory] : []), ...(experiments ? [experiments] : [])];
 				},
 				additionalExtensionPaths: resolvedExtensionPaths,
 				additionalSkillPaths: resolvedSkillPaths,

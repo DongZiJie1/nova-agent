@@ -205,7 +205,13 @@ describe("todo tool", () => {
 		seedStudioTodo({
 			history: [{ type: "due_at_changed", from: "2026-09-30", to: "2026-10-05", changedAt: "2026-09-29T00:00:00Z" }],
 		});
-		const result = await tool.execute("list-history", { action: "list" }, undefined, undefined, context());
+		const result = await tool.execute(
+			"list-history",
+			{ action: "list", detailed: true },
+			undefined,
+			undefined,
+			context(),
+		);
 		expect(JSON.parse(resultText(result)).todos[0].history).toEqual([
 			{ type: "due_at_changed", from: "2026-09-30", to: "2026-10-05", changedAt: "2026-09-29T00:00:00Z" },
 		]);
@@ -450,7 +456,13 @@ describe("todo tool", () => {
 			],
 		});
 
-		const listed = await tool.execute("get-list", { action: "list" }, undefined, undefined, context());
+		const listed = await tool.execute(
+			"get-list",
+			{ action: "list", detailed: true },
+			undefined,
+			undefined,
+			context(),
+		);
 		const listedTodo = JSON.parse(resultText(listed)).todos[0];
 		const listedDescription = listedTodo.description as string;
 		expect(listedDescription.endsWith("…")).toBe(true);

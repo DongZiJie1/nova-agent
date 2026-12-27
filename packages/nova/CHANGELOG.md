@@ -22,6 +22,8 @@
 
 ### Changed
 
+- Load todos on demand instead of embedding the list in the system prompt. The todo tool supports title, topic and tag search, compact results, and detailed listings on request.
+
 - Gave the Studio personal Nova a dedicated assistant prompt focused on brief replies, continuity, and delegation.
 - Removed file-writing and shell tools from the Studio personal Nova. Background Agents retain their own tool configuration.
 - Messages sent while Nova is running now queue as interjections by default. After the current model response and its tool calls finish, Nova labels the message in model context and asks the model to continue unfinished work. Explicit follow-ups still wait for the run to finish.

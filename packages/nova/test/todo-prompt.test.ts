@@ -1,77 +1,69 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { todoPrompt } from "../src/core/todo-prompt.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionContext } from "../src/core/extensions/types.ts";
+import { TodoStore } from "../src/core/todo-store.ts";
+import { createTodoToolDefinition, type TodoToolInput } from "../src/core/tools/todo.ts";
 
-const directories: string[] = [];
-
-afterEach(() => {
-	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
-});
-
-describe("todoPrompt", () => {
-	it("includes every todo in list order with only recent progress and no descriptions", () => {
-		const directory = mkdtempSync(join(tmpdir(), "nova-todo-prompt-"));
-		directories.push(directory);
-		const items = Array.from({ length: 51 }, (_, index) => ({
-			id: `todo_${index}`,
-			title: `Task ${index}`,
-			description: "x".repeat(700),
-			progress: [
-				{
-					id: `progress_${index}_a`,
-					at: "2026-09-01T23:59:59.999Z",
-					content: "old checkpoint",
-					source: "user",
-					editedAt: "2026-09-08T00:00:00.000Z",
-				},
-				{
-					id: `progress_${index}_b`,
-					at: "2026-09-02T00:00:00.000Z",
-					content: "y".repeat(300),
-					source: "agent",
-					percent: 50,
-				},
-				{
-					id: `progress_${index}_future`,
-					at: "2026-09-09T00:00:00.001Z",
-					content: "future checkpoint",
-					source: "user",
-				},
-			].filter((entry) => index !== 0 || entry.id === "progress_0_a"),
-			status: index === 0 ? "abandoned" : "pending",
-			priority: "medium",
-			source: "user",
-			createdAt: "2026-09-01T00:00:00.000Z",
-			updatedAt: "2026-09-01T00:00:00.000Z",
-			order: 50 - index,
-		}));
-		writeFileSync(join(directory, "todos.json"), JSON.stringify({ version: 1, items }));
-		const prompt = todoPrompt(directory, new Date("2026-09-09T00:00:00.000Z"));
-		expect(prompt).toContain("all 51 todos");
-		expect(prompt).toContain("Descriptions are omitted");
-		expect(prompt).toContain("past 7 days");
-		expect(prompt).toContain('action "get"');
-		expect(prompt).toContain('"todo_id"');
-		expect(prompt).not.toContain("old checkpoint");
-		expect(prompt).not.toContain("future checkpoint");
-		const summaries = JSON.parse(prompt!.split("\n")[2]);
-		expect(summaries.map((todo: { id: string }) => todo.id)).toEqual(items.map((todo) => todo.id).reverse());
-		for (const summary of summaries) {
-			expect(summary).not.toHaveProperty("description");
-			expect(summary).not.toHaveProperty("latestProgress");
-		}
-		expect(summaries[0]).toMatchObject({
-			progressCount: 3,
-			progress: [{ id: "progress_50_b", content: `${"y".repeat(50)}…`, source: "agent", percent: 50 }],
-		});
-		expect(summaries.at(-1)).toMatchObject({ id: "todo_0", status: "abandoned", progressCount: 1, progress: [] });
+describe("on-demand todo context", () => {
+	let directory: string;
+	beforeEach(() => {
+		directory = mkdtempSync(join(tmpdir(), "nova-todo-index-"));
+		vi.stubEnv("NOVA_CODING_AGENT_DIR", directory);
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		rmSync(directory, { recursive: true, force: true });
 	});
 
-	it("omits an empty todo list", () => {
-		const directory = mkdtempSync(join(tmpdir(), "nova-todo-prompt-"));
-		directories.push(directory);
-		expect(todoPrompt(directory)).toBeUndefined();
+	async function read(input: TodoToolInput) {
+		const result = await createTodoToolDefinition().execute(
+			"read",
+			input,
+			undefined,
+			undefined,
+			{} as ExtensionContext,
+		);
+		const block = result.content[0];
+		if (block.type !== "text") throw Error("Expected text");
+		return JSON.parse(block.text);
+	}
+
+	it("filters before pagination and loads omitted fields by stable ID", async () => {
+		const store = new TodoStore(directory);
+		expect((await read({ action: "list" })).todos).toEqual([]);
+		store.create({ title: "Other" });
+		const first = store.create({
+			title: "LoRA 训练",
+			description: "full details",
+			tags: ["实验"],
+			dueAt: "2026-12-31",
+		});
+		store.update(first.id, { status: "in_progress" });
+		store.appendProgress(first.id, { content: "checkpoint" });
+		const second = store.create({ title: "LoRA 评测", topic: "模型" });
+		const query = { action: "list", query: "lora", limit: 1 } as const;
+		const page = await read(query);
+		expect(page).toMatchObject({ total: 2, nextOffset: 1, truncated: true });
+		expect(page.todos[0]).toEqual({
+			id: first.id,
+			title: first.title,
+			topic: "实验",
+			tags: ["实验"],
+			status: "in_progress",
+			priority: "medium",
+			dueAt: first.dueAt,
+			progressCount: 1,
+		});
+		expect((await read({ ...query, offset: page.nextOffset })).todos[0].id).toBe(second.id);
+		expect((await read({ ...query, query: "模型" })).total).toBe(1);
+		expect((await read({ ...query, query: "实验", status: "pending" })).total).toBe(0);
+		const { todo } = await read({ action: "get", todo_id: page.todos[0].id });
+		expect(todo).toMatchObject({
+			description: "full details",
+			progress: [{ content: "checkpoint" }],
+			history: [{ type: "status_changed" }],
+		});
 	});
 });

@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { todoPrompt } from "../src/core/todo-prompt.ts";
 import { TodoStore } from "../src/core/todo-store.ts";
 import { todoSummary } from "../src/core/tools/todo.ts";
 
@@ -30,7 +29,7 @@ it.each(["append", "edit"])("completes a todo when %s progress reaches 100%% wit
 	}
 });
 
-it("records only actual due date and status changes and includes them in summaries and startup context", () => {
+it("records only actual due date and status changes and includes them in detailed summaries", () => {
 	const directory = mkdtempSync(join(tmpdir(), "nova-todo-history-"));
 	try {
 		const store = new TodoStore(directory);
@@ -49,7 +48,6 @@ it("records only actual due date and status changes and includes them in summari
 		]);
 		expect(todo.history.every((entry) => !Number.isNaN(Date.parse(entry.changedAt)))).toBe(true);
 		expect(todoSummary(todo).history).toEqual(todo.history);
-		expect(todoPrompt(directory)).toContain('"type":"due_at_changed"');
 		store.update(created.id, { status: "completed" });
 		expect(store.get(created.id).completedAt).toBe(todo.completedAt);
 	} finally {
