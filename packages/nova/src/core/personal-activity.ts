@@ -60,10 +60,5 @@ export function activityStores(dir = getAgentDir()) {
 	const inbox = process.env.NOVA_STUDIO_INBOX;
 	const pendingCandidates =
 		inbox && read("inbox", inbox).filter((i) => i.status === "pending" || i.status === "ready").length;
-	const todoChanges = read("todos")
-		.filter((t) => typeof t.updatedAt === "string" && Date.parse(t.updatedAt) >= Date.now() - 48 * 3600000)
-		.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
-		.slice(0, 5)
-		.map((t) => ({ title: String(t.title ?? "").slice(0, 60), status: t.status, at: t.updatedAt }));
-	return { work, todoChanges, pendingCandidates };
+	return { work, pendingCandidates };
 }

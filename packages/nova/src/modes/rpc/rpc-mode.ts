@@ -1,4 +1,5 @@
 import { listAgentTools } from "../../core/agent-tool-catalog.ts";
+import { readDailyContext, refreshDailyContext } from "../../core/daily-context.ts";
 import { markRotation, resumeRotations } from "../../core/memory/rotation-memory.ts";
 import { listInstalledAgentSkills } from "../../core/persistent-agent-skills.ts";
 import { needsRotation, PersonalHistory } from "../../core/personal-history.ts";
@@ -873,6 +874,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "prompt": {
 				if (targetAgentId === personalAgentId && timeline && !session.isStreaming) {
+					refreshDailyContext(targetRuntime.services.agentDir);
 					session.refreshSystemPrompt();
 					const activity = timeline.activity(session.sessionManager);
 					session.agent.state.messages = [
@@ -1122,7 +1124,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_context_snapshot": {
 				const activeToolNames = new Set(session.getActiveToolNames());
+				if (command.refresh) {
+					if (targetAgentId !== personalAgentId || session.isStreaming)
+						return error(id, command.type, "请在个人助手空闲时刷新");
+					refreshDailyContext(targetRuntime.services.agentDir, true);
+					session.refreshSystemPrompt();
+				}
 				const snapshot: RpcContextSnapshot = {
+					dailyUpdatedAt:
+						targetAgentId === personalAgentId
+							? readDailyContext(targetRuntime.services.agentDir)?.updatedAt
+							: undefined,
 					systemPrompt: session.contextSnapshotSystemPrompt,
 					personalContext:
 						targetAgentId === personalAgentId

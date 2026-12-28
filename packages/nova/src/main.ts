@@ -24,6 +24,7 @@ import {
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
+import { dailyPrompt } from "./core/daily-context.ts";
 import { experimentPrompt } from "./core/experiment-store.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
 import type { InlineExtension } from "./core/extensions/types.ts";
@@ -743,6 +744,7 @@ export async function main(args: string[], options?: MainOptions) {
 					? (base) => ({ ...base, skills: base.skills.filter((skill) => persistent.skills.includes(skill.name)) })
 					: undefined,
 				appendSystemPromptOverride: (base) => {
+					if (personalAssistant && !persistent) return [...base, ...dailyPrompt(agentDir)];
 					const userMemory = new UserMemoryStore(agentDir).toPrompt();
 					const experiments =
 						!persistent || persistent.tools.includes("experiment") ? experimentPrompt(getAgentDir()) : undefined;

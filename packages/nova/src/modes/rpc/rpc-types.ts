@@ -72,7 +72,7 @@ type RpcSessionCommand =
 
 	// State
 	| { id?: string; type: "get_state" }
-	| { id?: string; type: "get_context_snapshot" }
+	| { id?: string; type: "get_context_snapshot"; refresh?: boolean }
 
 	// Model
 	| { id?: string; type: "set_model"; provider: string; modelId: string }
@@ -218,6 +218,7 @@ export interface RpcSessionState {
 }
 
 export interface RpcContextSnapshot {
+	dailyUpdatedAt?: string;
 	personalContext?: Array<{ kind: string; content: string }>;
 	systemPrompt: string;
 	tools: Array<{

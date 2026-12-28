@@ -22,6 +22,8 @@
 
 ### Changed
 
+- Freeze personal profile, experiment names and recent todo progress on the first prompt each local day. Studio can refresh the snapshot explicitly.
+
 - Load todos on demand instead of embedding the list in the system prompt. The todo tool supports title, topic and tag search, compact results, and detailed listings on request.
 
 - Gave the Studio personal Nova a dedicated assistant prompt focused on brief replies, continuity, and delegation.
